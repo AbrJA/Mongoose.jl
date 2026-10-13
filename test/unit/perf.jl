@@ -108,9 +108,8 @@ end
     pf(preq, next0)
     @test @allocated(pf(preq, next0)) == 0
 
-    # Allocation count, not bytes: byte sizes vary by Julia version (96-208),
-    # counts do not. The single-pair fast path must stay at 4-5 allocs; the old
-    # delegating path (pair -> [pair] -> vector method) allocated 7.
+    # Allocation count, not bytes: the fast path is 4-5 allocs, the old
+    # delegating path allocated 7 (byte sizes vary by Julia version).
     h0 = Headers()                                        # hoisted: not measured
     Mongoose.Kernel.mergeheaders(h0, "A" => "1")          # warm up
     g0 = Base.gc_num()
