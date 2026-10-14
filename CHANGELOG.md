@@ -10,46 +10,6 @@ All notable changes to Mongoose.jl are documented here. The format is based on
 > gates: main suite, wire-level acceptance suite, Aqua + JET baseline, and a
 > green docs build.
 
-## [Unreleased]
-
-### Added
-- `route!(server, method, path) do req … end` and `ws!(server, path) do msg … end`
-  do-block forms (a do-block passes the handler first, so the argument order
-  mirrors the positional `route!(server, method, path, handler)`).
-- **`WSClient`** — the per-connection handle passed to WebSocket callbacks:
-  `id`, `uri`, the handshake `request` (DI services, headers, `remote_addr`),
-  and a per-connection `state::Dict{Symbol,Any}` created in `on_open` and
-  released with the connection. `sendws(server, client, data)` pushes to one
-  client (async: reply-queue safe from any task; sync: from a handler).
-- **Parametric WebSocket routes** — `ws!(app, "/rooms/:id::Int", …)` (and
-  `ws("/rooms/:id::Int", …)` in `@routes`) capture typed path parameters,
-  delivered as `client.params` (a `NamedTuple`) to `on_open`/`on_message`/
-  `on_close`; `*rest` wildcards capture the remainder. A failed typed capture
-  means "no WS match" and the request falls through to the HTTP pipeline. The
-  `matchws(router, uri) → (endpoint, params)` protocol hook defaults to the
-  exact `getwsendpoint` result, so custom routers keep working unchanged.
-
-### Changed
-- **Breaking**: WebSocket callbacks now receive the connection handle —
-  `on_message(msg, client)`, `on_open(req, client)`, `on_close(client)`.
-  Previously `on_message` had no way to identify the connection (stateful
-  handlers had to use global side tables).
-- **WebSocket handshakes now run through the middleware pipeline** (security
-  fix): global and path-scoped middleware (`bearer`, `apikey`, `ratelimit`,
-  `logger`, …) observe the upgrade request, and a short-circuiting response
-  (401/403/429) aborts the handshake. `on_open` receives the same `Request`
-  (with DI services) the middleware saw. Previously upgrades bypassed
-  middleware entirely, so `use(app, bearer(...))` did not protect WS endpoints.
-
-### Removed
-- **Breaking**: the per-method route DSL verbs — `get!`, `post!`, `put!`,
-  `patch!`, `delete!`, `options!`, `head!` — were removed. `get!`/`put!`/`delete!`
-  overloaded `Base` container semantics (`delete!(app, path, handler)`
-  *registered* a DELETE handler while reading as route removal), and the family
-  duplicated the `route!` protocol across `Router`, `App`, and `RouteGroup`.
-  Register with `route!(app, :delete, path, handler)`; `@routes` blocks keep
-  the short `get(...)`/`post(...)` names for compile-time static tables.
-
 ## [0.5.0] - 2026-10-09
 
 ### Added
@@ -71,6 +31,21 @@ All notable changes to Mongoose.jl are documented here. The format is based on
   `nothing` disables an endpoint (e.g. a single `/health`).
 - `App` is immutable and typed: `use(app, mw; paths)` and `provide(app, (name = value,))`
   return a rebuilt `App`; middleware and DI services live in the context type.
+- `route!(server, method, path) do req … end` and `ws!(server, path) do msg … end`
+  do-block forms (a do-block passes the handler first, so the argument order
+  mirrors the positional `route!(server, method, path, handler)`).
+- **`WSClient`** — the per-connection handle passed to WebSocket callbacks:
+  `id`, `uri`, the handshake `request` (DI services, headers, `remote_addr`),
+  and a per-connection `state::Dict{Symbol,Any}` created in `on_open` and
+  released with the connection. `sendws(server, client, data)` pushes to one
+  client (async: reply-queue safe from any task; sync: from a handler).
+- **Parametric WebSocket routes** — `ws!(app, "/rooms/:id::Int", …)` (and
+  `ws("/rooms/:id::Int", …)` in `@routes`) capture typed path parameters,
+  delivered as `client.params` (a `NamedTuple`) to `on_open`/`on_message`/
+  `on_close`; `*rest` wildcards capture the remainder. A failed typed capture
+  means "no WS match" and the request falls through to the HTTP pipeline. The
+  `matchws(router, uri) → (endpoint, params)` protocol hook defaults to the
+  exact `getwsendpoint` result, so custom routers keep working unchanged.
 
 ### Fixed
 - **Dispatch parity across `Router`, `freeze!`-compiled, and `StaticRouter`**:
@@ -117,6 +92,25 @@ All notable changes to Mongoose.jl are documented here. The format is based on
   `supportsws`/`supportstls`/`supportsstream` (were `canws`/`cantls`/`canstream`).
 - `StreamResponse{P}` is parameterized on its producer function.
 - `StaticRoute` is no longer exported; it is constructed by `@routes`.
+- **Breaking**: WebSocket callbacks now receive the connection handle —
+  `on_message(msg, client)`, `on_open(req, client)`, `on_close(client)`.
+  Previously `on_message` had no way to identify the connection (stateful
+  handlers had to use global side tables).
+- **WebSocket handshakes now run through the middleware pipeline** (security
+  fix): global and path-scoped middleware (`bearer`, `apikey`, `ratelimit`,
+  `logger`, …) observe the upgrade request, and a short-circuiting response
+  (401/403/429) aborts the handshake. `on_open` receives the same `Request`
+  (with DI services) the middleware saw. Previously upgrades bypassed
+  middleware entirely, so `use(app, bearer(...))` did not protect WS endpoints.
+
+### Removed
+- **Breaking**: the per-method route DSL verbs — `get!`, `post!`, `put!`,
+  `patch!`, `delete!`, `options!`, `head!` — were removed. `get!`/`put!`/`delete!`
+  overloaded `Base` container semantics (`delete!(app, path, handler)`
+  *registered* a DELETE handler while reading as route removal), and the family
+  duplicated the `route!` protocol across `Router`, `App`, and `RouteGroup`.
+  Register with `route!(app, :delete, path, handler)`; `@routes` blocks keep
+  the short `get(...)`/`post(...)` names for compile-time static tables.
 
 ### AOT
 - `juliac --trim=safe` builds working executables with the `StaticRouter`
@@ -124,6 +118,9 @@ All notable changes to Mongoose.jl are documented here. The format is based on
   real server on the C transport. The AOT profile runs the event loop inline
   (trimmed exes cannot run tasks) and is sync-only. Local reference builds
   live under `examples/aot/` (gitignored).
+- WebSocket routes in the AOT profile support typed params, per-connection
+  state, and DI: `WSClient` carries the server's concrete request type, so
+  `service(client.request, …)` stays trim-safe.
 
 ## [0.4.0] and earlier
 

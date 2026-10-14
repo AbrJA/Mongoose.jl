@@ -45,10 +45,24 @@ end
     return id
 end
 
-# Per-event client handle built from the connection record; params are empty
-# until typed parametric WS routes land (`matchws`).
-@inline _ws_client(id::Int, wsc::Kernel.WSConn, params=NamedTuple()) =
-    Kernel.WSClient(id, wsc.uri, params, wsc.request, wsc.state)
+# Services type of the context's registries bundle (generated constant).
+@generated function _services_type(::Type{G}) where {G<:NamedTuple}
+    names = G.parameters[1]
+    i = findfirst(==(:services), names)
+    i === nothing && return :(NamedTuple{(),Tuple{}})
+    return :(fieldtype(G, $i))
+end
+
+# Per-event client handle. The request is re-asserted to the server's concrete
+# request type (fixed per App), so `service(client.request, …)` stays
+# statically resolvable — including under juliac --trim=safe.
+@inline function _ws_client(id::Int, wsc::Kernel.WSConn, server::AbstractServer,
+                            params=NamedTuple())
+    S = _services_type(typeof(server.context.registries))
+    R = S === NamedTuple{(),Tuple{}} ? Request{Nothing} : Request{S}
+    req = wsc.request::R
+    return Kernel.WSClient(id, wsc.uri, params, req, wsc.state)
+end
 
 # Generation id for reply routing: a stale worker reply cannot hit a reused pointer.
 @inline function ws_id_of(server::AbstractServer, conn::MgConnection)::Int
@@ -99,7 +113,7 @@ function ws_upgrade!(server, conn, ev_data, uri, endpoint, msg, req,
         # client; a rejection discards it.
     id = _next_conn_id(server)
     wsc = Kernel.WSConn(uri, req)
-    client = _ws_client(id, wsc, params)
+    client = _ws_client(id, wsc, server, params)
 
     if endpoint.on_open !== nothing
         accepted = try
@@ -387,7 +401,7 @@ function ws_message(server::AbstractServer, router::AbstractRouter,
     matched = matchws(router, request.payload.uri)
     matched === nothing && return nothing
     endpoint, params = matched
-    client = _ws_client(request.id, request.payload.conn, params)
+    client = _ws_client(request.id, request.payload.conn, server, params)
     return call_ws_endpoint(endpoint, request, client)
 end
 
@@ -398,7 +412,7 @@ function ws_close(server::AbstractServer, router::AbstractRouter, conn_id::Int,
     endpoint, params = matched
     endpoint.on_close === nothing && return nothing
     try
-        endpoint.on_close(_ws_client(conn_id, wsc, params))
+        endpoint.on_close(_ws_client(conn_id, wsc, server, params))
     catch e
         @log_error "WebSocket on_close error uri=$(wsc.uri)" e catch_backtrace()
     end
@@ -419,22 +433,22 @@ end
     return nothing
 end
 
-@inline _scan_ws_msg(::Tuple{}, uri, parts, request) = nothing
-@inline function _scan_ws_msg(routes::Tuple, uri, parts, request)
+@inline _scan_ws_msg(::Tuple{}, uri, parts, request, server) = nothing
+@inline function _scan_ws_msg(routes::Tuple, uri, parts, request, server)
     route = routes[1]
     params = Kernel._match_ws_static(route, uri, parts)
     if params !== nothing
-        client = _ws_client(request.id, request.payload.conn, params)
+        client = _ws_client(request.id, request.payload.conn, server, params)
         return _invoke_ws_static(route, request, client)
     end
-    return _scan_ws_msg(Base.tail(routes), uri, parts, request)
+    return _scan_ws_msg(Base.tail(routes), uri, parts, request, server)
 end
 
 function ws_message(server::AbstractServer, router::StaticRouter,
                     request::Kernel.Tagged{Kernel.Intent})
     uri = request.payload.uri
     parts = Kernel._parts_for(Val(Kernel._has_ws_patterns(router.ws_routes)), uri)
-    return _scan_ws_msg(router.ws_routes, uri, parts, request)
+    return _scan_ws_msg(router.ws_routes, uri, parts, request, server)
 end
 
 @inline _run_ws_close(::Nothing, client) = nothing
@@ -447,19 +461,19 @@ end
     return nothing
 end
 
-@inline _scan_ws_close(::Tuple{}, uri, parts, conn_id, wsc) = nothing
-@inline function _scan_ws_close(routes::Tuple, uri, parts, conn_id, wsc)
+@inline _scan_ws_close(::Tuple{}, uri, parts, conn_id, wsc, server) = nothing
+@inline function _scan_ws_close(routes::Tuple, uri, parts, conn_id, wsc, server)
     route = routes[1]
     params = Kernel._match_ws_static(route, uri, parts)
     if params !== nothing
-        return _run_ws_close(route.on_close, _ws_client(conn_id, wsc, params))
+        return _run_ws_close(route.on_close, _ws_client(conn_id, wsc, server, params))
     end
-    return _scan_ws_close(Base.tail(routes), uri, parts, conn_id, wsc)
+    return _scan_ws_close(Base.tail(routes), uri, parts, conn_id, wsc, server)
 end
 
 function ws_close(server::AbstractServer, router::StaticRouter, conn_id::Int, wsc::Kernel.WSConn)
     parts = Kernel._parts_for(Val(Kernel._has_ws_patterns(router.ws_routes)), wsc.uri)
-    return _scan_ws_close(router.ws_routes, wsc.uri, parts, conn_id, wsc)
+    return _scan_ws_close(router.ws_routes, wsc.uri, parts, conn_id, wsc, server)
 end
 
 # --- Transport entry points ---

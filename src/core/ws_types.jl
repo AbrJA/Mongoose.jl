@@ -40,15 +40,17 @@ end
 # --- WSClient (public per-connection handle) ---
 
 """
-    WSClient{P} — the per-connection context passed to WebSocket callbacks.
+    WSClient{P,R} — the per-connection context passed to WebSocket callbacks.
 
     Fields:
     - `id::Int` — stable connection id (unique per server, monotonic).
     - `uri::String` — the path this connection upgraded on.
-    - `params::P` — route parameters (`NamedTuple()` today; typed route params
-      are on the roadmap).
-    - `request::Request` — the handshake request, with DI services attached:
-      `service(client.request, Val(:db))`, headers, `remote_addr`.
+    - `params::P` — typed route parameters (a `NamedTuple`; empty for exact
+      routes).
+    - `request::R` — the handshake request, with DI services attached:
+      `service(client.request, Val(:db))`, headers, `remote_addr`. `R` is the
+      server's concrete request type, so DI access stays type-stable and
+      trim-safe.
     - `state::Dict{Symbol,Any}` — per-connection state; create it in `on_open`
       and release it in `on_close` (it dies with the connection).
 
@@ -62,11 +64,11 @@ end
     Messages from one connection may run concurrently (worker pool); guard
     `state` mutations with a lock when that matters.
 """
-struct WSClient{P}
+struct WSClient{P,R}
     id::Int
     uri::String
     params::P
-    request::Request
+    request::R
     state::Dict{Symbol,Any}
 end
 

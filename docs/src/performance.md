@@ -151,8 +151,8 @@ Two constraints of the AOT profile (juliac/trim, not Mongoose):
   (stale task world age), so `blocking = true` runs the event loop **inline**
   and the profile is sync-mode only: no async workers, streams, or
   `background` tasks.
-- **No dynamic `Router`.** Runtime registration (`get!`/`route!`) is rejected by
-  the verifier; use `@routes`/`StaticRouter`.
+- **No dynamic `Router`.** Runtime registration (`route!`) is rejected by the
+  verifier; use `@routes`/`StaticRouter`.
 
 Static mounts (`serve!`) and `@routes` WebSocket endpoints are trim-safe:
 mounts are concrete `(dir, prefix)` pairs served by the C helper, and WS
