@@ -123,3 +123,13 @@
     end
 end
 
+
+@testset "uncaught handler error maps to 500 (sync and async, no trap)" begin
+    for s in (App(), App(2))
+        route!(s, :get, "/boom") do req; error("kaboom") end
+        with_server(s) do port
+            r = HTTP.get("http://127.0.0.1:$port/boom"; status_exception=false)
+            @test r.status == 500
+        end
+    end
+end

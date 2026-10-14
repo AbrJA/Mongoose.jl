@@ -16,3 +16,32 @@ end
     @test_throws ServerError trap(app, 600, Response(600, Pair{String,String}[], "bad"))
 end
 
+
+@testset "exception handlers are tried in registration order" begin
+    s = App()
+    s = trap(s, KeyError) do req, e
+        text("key"; status=400)
+    end
+    s = trap(s, ArgumentError) do req, e
+        text("arg"; status=400)
+    end
+    route!(s, :get, "/k") do req; throw(KeyError(:x)) end
+    route!(s, :get, "/a") do req; throw(ArgumentError("x")) end
+    with_server(s) do port
+        @test String(HTTP.get("http://127.0.0.1:$port/k"; status_exception=false).body) == "key"
+        @test String(HTTP.get("http://127.0.0.1:$port/a"; status_exception=false).body) == "arg"
+    end
+end
+
+@testset "a non-Response dynamic error page falls back to the default" begin
+    app = App()
+    app = trap(app, 418) do req
+        "not a response"
+    end
+    route!(app, :get, "/teapot") do req; Response(418, "") end
+    with_server(app) do port
+        r = HTTP.get("http://127.0.0.1:$port/teapot"; status_exception=false)
+        @test r.status == 418
+        @test occursin("Teapot", String(r.body))
+    end
+end

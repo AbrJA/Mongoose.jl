@@ -325,3 +325,15 @@ end
     sr = StreamResponse(_ -> nothing, 200; content_type="text/event-stream")
     @test contains(sprint(show, sr), "StreamResponse(200 OK, text/event-stream, 0 headers)")
 end
+
+@testset "mergeheaders single pair with prepend" begin
+    h = Headers(["a" => "1"])
+    @test Mongoose.Kernel.mergeheaders(h, "b" => "2").data == ["a" => "1", "b" => "2"]
+    @test Mongoose.Kernel.mergeheaders(h, "b" => "2"; prepend=true).data == ["b" => "2", "a" => "1"]
+end
+
+@testset "HTTPError without a known reason" begin
+    msg = sprint(showerror, HTTPError{599}("boom"))
+    @test occursin("HTTPError 599", msg)
+    @test occursin("boom", msg)
+end

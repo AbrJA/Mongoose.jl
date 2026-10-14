@@ -240,3 +240,12 @@ end
     @test !isrunning(app)
     @test url(app) === nothing
 end
+
+@testset "a throwing onstart hook does not prevent startup" begin
+    s = App()
+    route!(s, :get, "/") do req; text("ok") end
+    s = onstart(s, () -> error("boom"))
+    with_server(s) do port
+        @test HTTP.get("http://127.0.0.1:$port/"; status_exception=false).status == 200
+    end
+end

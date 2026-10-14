@@ -17,3 +17,14 @@
     end
 end
 
+
+struct _Csv <: Mongoose.Kernel.AbstractFormat end
+Mongoose.mime(::Type{_Csv}) = "text/csv"
+Mongoose.encode(::Type{_Csv}, body) = string(body)
+
+@testset "custom format resolves its Content-Type" begin
+    @test Mongoose.Kernel.contenttypepair(_Csv) == ("Content-Type" => "text/csv")
+    r = Response(_Csv, "a,b")
+    @test get(r.headers, "content-type", "") == "text/csv"
+    @test String(r.body) == "a,b"
+end

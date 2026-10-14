@@ -241,3 +241,13 @@ end
     @test errorstatus(HTTPError{501}("m")) == 501
     @test Mongoose.statusreason(501) == "Not Implemented"
 end
+
+@testset "query values are URL-encoded and decoded" begin
+    app = App()
+    route!(app, :get, "/q") do req
+        text(query(req, "v", ""))
+    end
+    client = FakeTransport(app)
+    @test String(client(:get, "/q"; query=Dict("v" => "a b")).body) == "a b"
+    @test String(client(:get, "/q"; query=Dict("v" => "héllo")).body) == "héllo"
+end

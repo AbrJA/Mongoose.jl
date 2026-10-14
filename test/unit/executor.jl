@@ -72,3 +72,19 @@ end
     @test take!(exec.replies) === tagged
     @test Mongoose._offer_reply!(exec, tagged) === true
 end
+
+@testset "worker supervisor respawns dead workers; submit! rejects when stopped" begin
+    exec = AsyncExecutor(2, 4)
+    Mongoose.init_executor!(exec)
+    Mongoose.start!(exec, nothing)
+    t1 = exec.worker_tasks[1]
+    Base.schedule(t1, InterruptException(); error=true)
+    wait_until(timeout=3.0) do
+        istaskdone(t1)
+    end
+    Mongoose.supervise_workers!(exec)
+    @test exec.worker_tasks[1] !== t1
+    @test !istaskdone(exec.worker_tasks[1])
+    Mongoose.stop!(exec)
+    @test submit!(exec, () -> nothing) == false
+end

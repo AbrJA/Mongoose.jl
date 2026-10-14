@@ -90,3 +90,46 @@ using Sockets
         end
     end
 end
+
+@testset "param edge cases" begin
+    s = App()
+    ws!(s, "/rooms/:id::Int"; on_message=(msg, client) -> Message("room=$(client.params.id)"))
+    ws!(s, "/u/:name"; on_message=(msg, client) -> Message("hi $(client.params.name)"))
+    ws!(s, "/files/*rest"; on_message=(msg, client) -> Message("file[$(client.params.rest)]"))
+    ws!(s, "/pair/:a/:b"; on_message=(msg, client) -> Message("$(client.params.a)-$(client.params.b)"))
+    ws!(s, "/n/:v::Float64"; on_message=(msg, client) -> Message("v=$(client.params.v)"))
+    ws!(s, "/b/:v::Bool"; on_message=(msg, client) -> Message("b=$(client.params.v)"))
+    with_server(s) do port
+        # Query strings are stripped before matching.
+        HTTP.WebSockets.open("ws://127.0.0.1:$port/rooms/7?x=1") do ws
+            HTTP.WebSockets.send(ws, "x")
+            @test String(HTTP.WebSockets.receive(ws)) == "room=7"
+        end
+        # Percent-encoded and unicode captures are decoded.
+        HTTP.WebSockets.open("ws://127.0.0.1:$port/u/a%20b") do ws
+            HTTP.WebSockets.send(ws, "x")
+            @test String(HTTP.WebSockets.receive(ws)) == "hi a b"
+        end
+        HTTP.WebSockets.open("ws://127.0.0.1:$port/u/h%C3%A9llo") do ws
+            HTTP.WebSockets.send(ws, "x")
+            @test String(HTTP.WebSockets.receive(ws)) == "hi héllo"
+        end
+        # A wildcard matches an empty remainder.
+        HTTP.WebSockets.open("ws://127.0.0.1:$port/files/") do ws
+            HTTP.WebSockets.send(ws, "x")
+            @test String(HTTP.WebSockets.receive(ws)) == "file[]"
+        end
+        HTTP.WebSockets.open("ws://127.0.0.1:$port/pair/a/b") do ws
+            HTTP.WebSockets.send(ws, "x")
+            @test String(HTTP.WebSockets.receive(ws)) == "a-b"
+        end
+        HTTP.WebSockets.open("ws://127.0.0.1:$port/n/1.5") do ws
+            HTTP.WebSockets.send(ws, "x")
+            @test String(HTTP.WebSockets.receive(ws)) == "v=1.5"
+        end
+        HTTP.WebSockets.open("ws://127.0.0.1:$port/b/true") do ws
+            HTTP.WebSockets.send(ws, "x")
+            @test String(HTTP.WebSockets.receive(ws)) == "b=true"
+        end
+    end
+end

@@ -78,3 +78,14 @@ end
         JSON.parse(line)                     # must remain valid JSON
     end
 end
+
+@testset "structured log escaping" begin
+    E = Mongoose.Kernel._escape
+    @test E("plain") == "plain"
+    @test E("a\"b") == "a\\\"b"
+    @test E("a\\b") == "a\\\\b"
+    @test E("a\nb") == "a\\nb"
+    @test E("a\tb") == "a\\tb"
+    @test E("a\rb") == "a\\rb"
+    @test occursin("\\u0001", E("a\1b"))
+end

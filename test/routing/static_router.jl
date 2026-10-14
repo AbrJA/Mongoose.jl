@@ -331,3 +331,22 @@
         @test String(client(:get, "/nope").body) == "fallback"
     end
 end
+
+@testset "static WS dispatch walks past non-matching routes" begin
+    closed = Ref(false)
+    router = @routes begin
+        ws("/a", (msg, client) -> Message("a"))
+        ws("/b", (msg, client) -> Message("b"); on_close = client -> (closed[] = true))
+    end
+    app = App(router=router)
+    with_server(app) do port
+        HTTP.WebSockets.open("ws://127.0.0.1:$port/b") do ws
+            HTTP.WebSockets.send(ws, "x")
+            @test String(HTTP.WebSockets.receive(ws)) == "b"
+        end
+        wait_until(timeout=5.0) do
+            closed[]
+        end
+    end
+    @test closed[]
+end

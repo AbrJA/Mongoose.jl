@@ -142,3 +142,18 @@ end
         @test get(denied.headers, "access-control-allow-origin", nothing) === nothing
     end
 end
+@testset "CORS leaves streaming responses untouched" begin
+    s = App()
+    route!(s, :get, "/events") do req
+        sse(req) do writer
+            emit(writer; data="x")
+        end
+    end
+    s = use(s, cors(origins="*"))
+    with_server(s) do port
+        r = HTTP.get("http://127.0.0.1:$port/events"; status_exception=false,
+                     headers=["Origin" => "http://example.com"], read_idle_timeout=5)
+        @test r.status == 200
+        @test occursin("data: x", String(r.body))
+    end
+end

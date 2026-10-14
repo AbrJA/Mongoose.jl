@@ -116,3 +116,17 @@
         end
     end
 end
+@testset "expired entries are swept after the cleanup interval" begin
+    mw = ratelimit(max_requests=5, window_seconds=1)
+    req = Request(:get, "/", Dict{String,String}(), Pair{String,String}[], "")
+    next() = text("ok")
+    mw(req, next)
+    shard = Mongoose.Kernel._shard(mw, "unknown")
+    @test !isempty(shard.tracker)
+    # Plant a stale entry and backdate the cleanup timer so the next call sweeps.
+    shard.tracker["stale"] = (3, time() - mw.window_seconds - 1)
+    shard.last_cleanup[] = time() - mw.cleanup_interval - 1
+    mw(req, next)
+    @test !haskey(shard.tracker, "stale")
+    @test length(shard.tracker) == 1
+end

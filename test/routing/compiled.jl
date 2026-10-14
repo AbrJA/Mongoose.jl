@@ -257,3 +257,14 @@ end
         @test isempty(h.body)
     end
 end
+
+@testset "frozen param route with scoped middleware" begin
+    r = Router()
+    route!(r, :get, "/users/:id::Int", (req, id) -> text("u$id");
+           middleware=((req, next) -> next(),))
+    freeze!(r)
+    ctx = RequestContext(r)
+    res = process(ctx, Request(:get, "/users/7", Dict{String,String}(), Pair{String,String}[], ""))
+    @test res.status == 200
+    @test String(res.body) == "u7"
+end

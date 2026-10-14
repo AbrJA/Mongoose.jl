@@ -23,3 +23,19 @@
         @test resp.status == 200
     end
 end
+
+# Minimal router implementing only `getwsendpoint`: exercises the `matchws`
+# protocol default (exact endpoint + empty params) and the `_method_bit` guard.
+struct _WSDefaultRouter <: AbstractRouter end
+Mongoose.Kernel.getwsendpoint(::_WSDefaultRouter, uri::AbstractString) =
+    uri == "/ws" ? Mongoose.Kernel.WSEndpoint(on_message=(m, c) -> nothing) : nothing
+
+@testset "matchws protocol default" begin
+    r = _WSDefaultRouter()
+    matched = Mongoose.Kernel.matchws(r, "/ws")
+    @test matched !== nothing
+    ep, params = matched
+    @test ep isa Mongoose.Kernel.WSEndpoint
+    @test params === NamedTuple()
+    @test Mongoose.Kernel.matchws(r, "/missing") === nothing
+end

@@ -53,3 +53,18 @@ end
     end
 end
 
+
+@testset "nested groups inherit prefix + middleware" begin
+    api = group("/api") do g
+        group!(g, "/v1"; middleware=[cors()]) do inner
+            route!(inner, :get, "/items", req -> text("items"))
+        end
+    end
+    app = App()
+    mount!(app, api)
+    @test Mongoose.hasroute(app, "/api/v1/items")
+    res = process(app.context,
+                  Request(:get, "/api/v1/items", Dict{String,String}(), Pair{String,String}[], ""))
+    @test res.status == 200
+    @test String(res.body) == "items"
+end

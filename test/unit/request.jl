@@ -352,3 +352,11 @@ end
     @test !contains(sprint(show, Request(; method=:get, uri="/y")), "body")
     @test contains(sprint(show, Request(; method=:get, uri="/y", headers=["A" => "b"])), "1 header")
 end
+
+@testset "quoted multipart boundary" begin
+    body = "--BOUND\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--BOUND--\r\n"
+    req = Request(:post, "/", "/", Dict{String,String}(),
+        Headers(["content-type" => "multipart/form-data; boundary=\"BOUND\""]), body)
+    parts = parsemultipart(req)
+    @test parts["a"] == "1"
+end

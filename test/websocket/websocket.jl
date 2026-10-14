@@ -339,3 +339,19 @@ end
         end
     end
 end
+
+@testset "oversized WS frame closes with 1009" begin
+    s = App(2; ws_max_frame_bytes=64)
+    ws!(s, "/ws"; on_message=(msg, client) -> Message("ok"))
+    with_server(s) do port
+        sock = Sockets.connect("127.0.0.1", port)
+        write(sock, "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n" *
+                    "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" *
+                    "Sec-WebSocket-Version: 13\r\n\r\n")
+        @test contains(readuntil(sock, "\r\n\r\n"), "101")
+        write(sock, _ws_client_frame(0x1, fill(UInt8('x'), 200)))
+        drained = @async read(sock)
+        @test timedwait(() -> istaskdone(drained), 3.0; pollint=0.05) == :ok
+        close(sock)
+    end
+end

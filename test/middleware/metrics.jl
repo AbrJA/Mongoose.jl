@@ -78,3 +78,18 @@ end
         @test contains(body, "mongoose_ws_frames_dropped 0")
     end
 end
+
+@testset "counters for every method + +Inf histogram bucket" begin
+    mw = metrics()
+    ctx = RequestContext(Router(); middlewares=(mw,))
+    for m in (:post, :put, :delete, :patch, :options, :head, :brew)
+        process(ctx, Request(m, "/x", Dict{String,String}(), Pair{String,String}[], ""))
+    end
+    resp = process(ctx, Request(:get, "/metrics", Dict{String,String}(), Pair{String,String}[], ""))
+    body = String(resp.body)
+    for name in ("POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD", "OTHER")
+        @test occursin("method=\"$name\"", body)
+    end
+    @test occursin("le=\"+Inf\"", body)
+    @test Mongoose.Kernel._histidx(20.0) == Mongoose.Kernel._N_HIST_BUCKETS
+end

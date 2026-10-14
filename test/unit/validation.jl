@@ -76,3 +76,23 @@
     end
 end
 
+
+@testset "optional fields and constructor failures" begin
+    struct OptUser
+        name::String
+        age::Union{Nothing,Int}
+    end
+    req = Request(:post, "/", "/", Dict{String,String}(), Headers(), """{"name":"Ada"}""")
+    u = validate(req, OptUser)
+    @test u.name == "Ada"
+    @test u.age === nothing
+    req2 = Request(:post, "/", "/", Dict{String,String}(), Headers(), """{"name":"Ada","age":null}""")
+    @test validate(req2, OptUser).age === nothing
+
+    struct PosOnly
+        n::Int
+        PosOnly(n::Int) = n > 0 ? new(n) : error("must be positive")
+    end
+    req3 = Request(:post, "/", "/", Dict{String,String}(), Headers(), """{"n":-1}""")
+    @test_throws ValidationError validate(req3, PosOnly)
+end

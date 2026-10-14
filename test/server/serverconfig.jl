@@ -58,3 +58,14 @@ end
     @test_throws Mongoose.ServerError App(max_header_bytes=-1)
     @test_throws Mongoose.ServerError App(max_header_bytes=Mongoose.C_RECV_CEILING_BYTES + 1)
 end
+
+@testset "TLS material loading + error-code validation" begin
+    bytes = UInt8[0x2d, 0x2d]
+    @test Mongoose.load_tls_material(bytes; field="tls") === bytes
+    pem = "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----"
+    @test Mongoose.load_tls_material(pem; field="cert") == pem
+    @test Mongoose.load_tls_material(""; field="cert") == ""
+    @test_throws Mongoose.ServerError Mongoose.load_tls_material("/nonexistent/cert.pem"; field="cert")
+    @test_throws Mongoose.ServerError Mongoose.load_tls_material("not a pem"; field="cert")
+    @test_throws Mongoose.ServerError App(errors=Dict(99 => Response(200, "")))
+end
