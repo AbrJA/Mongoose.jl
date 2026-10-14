@@ -249,3 +249,14 @@ end
         @test HTTP.get("http://127.0.0.1:$port/"; status_exception=false).status == 200
     end
 end
+
+@testset "a throwing onstop hook is logged during shutdown" begin
+    s = App()
+    route!(s, :get, "/") do req; text("ok") end
+    s = onstop(s, () -> error("stop boom"))
+    port = fresh_port()
+    start!(s; port=port, blocking=false)
+    wait_for_server("http://127.0.0.1:$port/"; timeout=10)
+    shutdown!(s)
+    @test !isrunning(s)
+end

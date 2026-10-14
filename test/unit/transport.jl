@@ -23,3 +23,9 @@
     @test contains(String(resp.body), "hi")
     @test app.runtime.running[] == false  # never started the C server
 end
+
+@testset "linked mongoose version is a string" begin
+    v = Mongoose.mgjl_version()
+    @test v isa String
+    @test !isempty(v)
+end

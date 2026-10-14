@@ -350,3 +350,15 @@ end
     end
     @test closed[]
 end
+
+@testset "static WS callback exceptions are logged" begin
+    router = @routes begin
+        ws("/boom", (msg, client) -> error("static boom"))
+    end
+    app = App(router=router)
+    with_server(app) do port
+        HTTP.WebSockets.open("ws://127.0.0.1:$port/boom") do ws
+            HTTP.WebSockets.send(ws, "x")
+        end
+    end
+end

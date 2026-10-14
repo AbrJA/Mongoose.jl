@@ -35,3 +35,21 @@
         end
     end
 end
+
+@testset "callback exceptions are logged, connection survives" begin
+    s = App()
+    opened = Ref(false)
+    ws!(s, "/ws";
+        on_open = (req, client) -> (opened[] = true; error("open boom")),
+        on_message = (msg, client) -> (msg.data == "boom" ? error("msg boom") : Message("ok")),
+        on_close = client -> error("close boom"))
+    with_server(s) do port
+        HTTP.WebSockets.open("ws://127.0.0.1:$port/ws") do ws
+            HTTP.WebSockets.send(ws, "boom")      # handler throws -> no reply
+            HTTP.WebSockets.send(ws, "x")         # connection still alive
+            @test String(HTTP.WebSockets.receive(ws)) == "ok"
+        end
+        sleep(0.2)
+    end
+    @test opened[]
+end
