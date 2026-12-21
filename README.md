@@ -16,13 +16,6 @@
     <img src="https://img.shields.io/badge/license-GPL--2-green.svg" alt="License"/>
 </p>
 
-> **Maintenance mode (0.5.0).** Mongoose.jl is feature-frozen and receives
-> bug/security fixes only. For new projects needing a general HTTP stack
-> (HTTP/2, clients, retries, proxies, MIT license) use
-> [HTTP.jl](https://github.com/JuliaWeb/HTTP.jl) 2.x. Mongoose.jl's niche is
-> **trim-safe AOT** (`juliac --trim=safe`, 0 verifier errors), tiny
-> single-binary edge/CLI servers, and typed compile-time routing (`@routes`).
-
 ---
 
 ## ✨ Why Mongoose.jl?
