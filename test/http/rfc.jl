@@ -70,6 +70,9 @@ end
         end
 
         @testset "401 challenge (RFC 9110 §15.5.2)" begin
+            rbad = _raw_http(port, "GET /bear HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n")
+            @test startswith(rbad, "HTTP/1.1 401")
+            @test occursin("WWW-Authenticate: Bearer", rbad)
             for (path, challenge) in (("/key", "WWW-Authenticate: ApiKey"),
                                       ("/bear", "WWW-Authenticate: Bearer"),
                                       ("/throw401", "WWW-Authenticate: Bearer"),

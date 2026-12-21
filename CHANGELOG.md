@@ -61,6 +61,10 @@ All notable changes to Mongoose.jl are documented here. The format is based on
   Implemented` (RFC 9110 §15.6.2) on all three dispatchers (a new
   `MethodNotImplemented` `RouteResult`), independent of the path. Mixed-case
   method `Symbol`s (`:GET`) still normalize (`:get`).
+- **Bearer invalid token → `401 Unauthorized`** with `WWW-Authenticate: Bearer`
+  (was `403`; RFC 6750 §3.1 `invalid_token` is a challenge). `BasicAuth`
+  precomputes the expected `Basic …` header at construction (no per-request
+  `base64encode`) and rejects control characters in `realm`.
 - **RFC 9110/9112 wire conformance**: HTTP/1.1 requests without exactly one
   valid `Host` header answer `400` (and close); absolute-form request targets
   (`GET http://host/path`) are accepted and routed on their origin-form;

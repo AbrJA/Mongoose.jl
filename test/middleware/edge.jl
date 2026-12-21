@@ -79,7 +79,7 @@
             resp = HTTP.get("http://127.0.0.1:$port/protected";
                 status_exception=false,
                 headers=["Authorization" => "Bearer wrong-token"])
-            @test resp.status == 403
+            @test resp.status == 401
 
             resp = HTTP.get("http://127.0.0.1:$port/protected";
                 status_exception=false,

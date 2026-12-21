@@ -25,7 +25,7 @@ import Base64
         end
     end
 
-    @testset "Invalid token returns 403" begin
+    @testset "Invalid token returns 401 (RFC 6750 §3.1)" begin
         s = App()
         route!(s, :get, "/secure") do req; text("secret") end
         s = use(s, bearer(token -> token == "valid-token"))
@@ -34,7 +34,8 @@ import Base64
             resp = HTTP.get("http://127.0.0.1:$port/secure";
                 status_exception=false,
                 headers=["Authorization" => "Bearer wrong-token"])
-            @test resp.status == 403
+            @test resp.status == 401
+            @test HTTP.header(resp, "WWW-Authenticate") == "Bearer"
         end
     end
 
@@ -129,9 +130,10 @@ end
         resp = client(:get, "/"; headers=["authorization" => "Bearer secret-token-123"])
         @test resp.status == 200
 
-        # Invalid token
+        # Invalid token → 401 challenge (RFC 6750 §3.1)
         resp = client(:get, "/"; headers=["authorization" => "Bearer wrong-token"])
-        @test resp.status == 403
+        @test resp.status == 401
+        @test get(resp.headers, "www-authenticate", "") == "Bearer"
 
         # Missing header
         resp = client(:get, "/")
@@ -181,4 +183,11 @@ end
         @test ok.status == 200
         @test String(ok.body) == "secret data"
     end
+end
+
+@testset "BasicAuth builder guards" begin
+    @test_throws ArgumentError basicauth("admin", "pw"; realm="bad\r\nX-Evil: 1")
+    mw = basicauth("admin", "pw"; realm="ops")
+    @test startswith(mw.expected, "Basic ")
+    @test !isempty(mw.expected) && !occursin("\r", mw.expected)
 end

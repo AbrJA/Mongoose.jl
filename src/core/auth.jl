@@ -1,5 +1,5 @@
 """
-    Authentication middleware — Bearer token and API key authentication.
+    Authentication middleware — Bearer token, API key, and HTTP Basic.
 """
 
 # Constant-time string comparison to prevent timing attacks
@@ -36,7 +36,9 @@ function (mw::Bearer)(request::Request, next::Function)
     token = auth_header[8:end]
 
     if !mw.validator(token)
-        return Response(Plain, "403 Forbidden: Invalid token"; status=403)
+        # RFC 6750 §3.1: invalid_token is a 401 challenge (not 403).
+        return Response(Plain, "401 Unauthorized: Invalid token"; status=401,
+                        headers=["WWW-Authenticate" => "Bearer"])
     end
 
     return next()
@@ -114,16 +116,18 @@ struct BasicAuth <: AbstractMiddleware
     user::String
     password::String
     realm::String
+    expected::String   # precomputed "Basic <base64(user:password)>"
+    function BasicAuth(user::String, password::String, realm::String)
+        _has_ctl(realm) && throw(ArgumentError("BasicAuth realm contains control characters"))
+        return new(user, password, realm, "Basic " * base64encode(user * ":" * password))
+    end
 end
 
 function (mw::BasicAuth)(request::Request, next::Function)
     auth_header = get(request.headers, "authorization", nothing)
-    expected = "Basic " * base64encode(mw.user * ":" * mw.password)
-
-    if auth_header !== nothing && _constant_time_eq(auth_header, expected)
+    if auth_header !== nothing && _constant_time_eq(auth_header, mw.expected)
         return next()
     end
-
     return Response(Plain, "401 Unauthorized"; status=401,
                     headers=["WWW-Authenticate" => "Basic realm=\"$(mw.realm)\""])
 end
