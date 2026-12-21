@@ -95,6 +95,18 @@ All notable changes to Mongoose.jl are documented here. The format is based on
   default), including thrown `UnauthorizedError`s and custom 401 responses.
 
 ### Performance
+- **WebSocket hot path** — the endpoint and typed params resolved at handshake
+  are cached on the connection (`StaticRouter` stores the route index and
+  recovers concrete types through generated dispatch; dynamic routers cache
+  endpoint + params), so messages and `on_close` no longer re-run `matchws`,
+  split the URI, or decode params per frame. The ordered-dispatch pending queue
+  uses a head index with amortized compaction instead of `popfirst!` (no
+  O(n²) shifts in bursts), and the handshake reuses the pipeline request's
+  headers instead of parsing them twice.
+- **Incremental response header validation** — `mergeheaders(::Response, …)`
+  validates only the newly added pairs (O(k) instead of O(k²) across
+  middleware chains); `formatheaders` still drops invalid fields as the final
+  safety net.
 - Allocation-free ASCII case-insensitive matching: `Headers.get`/`haskey`,
   `header()`, `Bearer` scheme checks, and `Connection: close` token parsing no
   longer allocate `lowercase`/`split` copies (512–640 B → 0 B per lookup or

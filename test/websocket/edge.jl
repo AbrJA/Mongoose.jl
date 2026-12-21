@@ -163,3 +163,32 @@ end
         @test startswith(rok, "HTTP/1.1 101")
     end
 end
+
+@testset "Ordered WS burst (head index + compaction)" begin
+    N = 80
+    gate = Channel{Nothing}(1)
+    first_in = Channel{Int}(1)
+    s = App(2)
+    ws!(s, "/burst"; on_message = (msg, client) -> begin
+        n = parse(Int, msg.data)
+        if n == 1
+            put!(first_in, n)
+            take!(gate)
+        end
+        return Message("b$n")
+    end)
+    with_server(s) do port
+        HTTP.WebSockets.open("ws://127.0.0.1:$port/burst") do ws
+            HTTP.WebSockets.send(ws, "1")
+            @test take!(first_in) == 1
+            for i in 2:N
+                HTTP.WebSockets.send(ws, string(i))
+            end
+            sleep(0.2)
+            put!(gate, nothing)
+            for i in 1:N
+                @test String(HTTP.WebSockets.receive(ws)) == "b$i"
+            end
+        end
+    end
+end

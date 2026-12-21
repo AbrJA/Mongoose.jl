@@ -338,6 +338,28 @@ end
     @test occursin("boom", msg)
 end
 
+@testset "mergeheaders validates only the new pairs" begin
+    base = Response(200, ["X-Base" => "1"], "ok")
+    @test_throws ArgumentError Mongoose.mergeheaders(base, ["X-Bad" => "v\r\nInjected: 1"])
+    @test_throws ArgumentError Mongoose.mergeheaders(base, "X-Bad\r\n" => "v")
+    @test_throws ArgumentError Mongoose.mergeheaders(base, "Content-Length" => "3")
+    @test_throws ArgumentError Mongoose.mergeheaders(base, ["Transfer-Encoding" => "chunked"])
+    ok = Mongoose.mergeheaders(base, ["X-New" => "2"])
+    @test get(ok.headers, "x-new", nothing) == "2"
+    okp = Mongoose.mergeheaders(base, "X-Pre" => "0"; prepend=true)
+    @test first(okp.headers).first == "X-Pre"
+
+    # A field injected via push! does not turn later merges into errors; the
+    # serialization guard still drops it on the wire.
+    mut = Response(200, Pair{String,String}[], "ok")
+    push!(mut.headers, "X-Evil" => "a\r\nX-Pwned: 1")
+    merged = Mongoose.mergeheaders(mut, ["X-Good" => "1"])
+    @test get(merged.headers, "x-good", nothing) == "1"
+    out = Mongoose.Kernel.formatheaders(merged.headers)
+    @test !occursin("X-Pwned", out)
+    @test occursin("X-Good: 1", out)
+end
+
 @testset "Response header injection guard" begin
     @test_throws ArgumentError Response(200, ["X-Bad" => "a\r\nX-Evil: 1"], "ok")
     @test_throws ArgumentError Response(200, ["X-Bad\nX-Evil" => "1"], "ok")

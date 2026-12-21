@@ -108,10 +108,27 @@ end
     return Headers(merged)
 end
 
+# Validate only the newly merged pairs: headers already on `res` were checked
+# at construction (or will be dropped by `formatheaders` if injected via
+# `push!`), so middleware chains stay O(k) instead of O(k²) byte scans.
+@inline function _validate_merged_headers(extra::Pair{String,String})::Pair{String,String}
+    _valid_response_header(extra.first, extra.second) ||
+        _invalid_response_header(extra.first, extra.second)
+    return extra
+end
+@inline function _validate_merged_headers(extra::AbstractVector{<:Pair{String,String}})
+    for p in extra
+        _valid_response_header(p.first, p.second) ||
+            _invalid_response_header(p.first, p.second)
+    end
+    return extra
+end
 @inline function mergeheaders(res::Response,
                               extra::Union{Pair{String,String},AbstractVector{<:Pair{String,String}}};
                               prepend::Bool=false)
-    return Response(res.status, mergeheaders(res.headers, extra; prepend=prepend), res.body)
+    _validate_merged_headers(extra)
+    return _unchecked_response(res.status,
+        mergeheaders(res.headers, extra; prepend=prepend), res.body)
 end
 
 # --- Primary ergonomic constructor: status + body ---

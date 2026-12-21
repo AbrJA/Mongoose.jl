@@ -94,8 +94,8 @@ come back as `403` Responses so they travel the normal send path; a successful
 upgrade (or mongoose's 426 for a non-upgrade request) returns `WS_UPGRADED`.
 """
 function ws_upgrade!(server, conn, ev_data, uri, endpoint, msg, req,
-                     params)::Union{WSUpgraded,Response}
-    headers = parse_headers(msg)
+                     params, route_idx::Int=0)::Union{WSUpgraded,Response}
+    headers = req.headers
     # Gate on Sec-WebSocket-Key: mongoose's own acceptance criterion (else 426).
     if !haskey(headers, "sec-websocket-key")
         mg_ws_upgrade(conn, ev_data, C_NULL)
@@ -122,7 +122,7 @@ function ws_upgrade!(server, conn, ev_data, uri, endpoint, msg, req,
         # Allocate the record before `on_open` so the callback gets a live
         # client; a rejection discards it.
     id = _next_conn_id(server)
-    wsc = Kernel.WSConn(uri, req)
+    wsc = Kernel.WSConn(uri, req, route_idx, route_idx == 0 ? endpoint : nothing, params)
     client = _ws_client(id, wsc, server, params)
 
     if endpoint.on_open !== nothing
@@ -160,9 +160,11 @@ struct _WSUpgradeTerminal{S,C,E,U,Ep,P,Msg}
     endpoint::Ep
     params::P
     msg::Msg
+    route_idx::Int
 end
 @inline (t::_WSUpgradeTerminal)(req::Request) =
-    ws_upgrade!(t.server, t.conn, t.ev_data, t.uri, t.endpoint, t.msg, req, t.params)
+    ws_upgrade!(t.server, t.conn, t.ev_data, t.uri, t.endpoint, t.msg, req, t.params,
+                t.route_idx)
 
 # 0-arity pipeline runner for `_guarded_process` (terminal + middleware).
 struct _WSRunPipeline{R,M,T}
@@ -185,11 +187,13 @@ struct _WSUpgradeDispatch{S,C,E,M,U,Msg}
 end
 
 # Runs for a matched WS endpoint (concrete per route on the static path).
-function (d::_WSUpgradeDispatch)(endpoint, params)
+# `route_idx` is the 1-based StaticRouter route position (0 for other routers).
+function (d::_WSUpgradeDispatch)(route_idx::Int, endpoint, params)
     req = Kernel._attach_services(
         adapt_request(d.msg, d.method, d.uri; remote_addr=cached_remote_addr(d.server, d.conn)),
         d.server.context.registries.services)
-    terminal = _WSUpgradeTerminal(d.server, d.conn, d.ev_data, d.uri, endpoint, params, d.msg)
+    terminal = _WSUpgradeTerminal(d.server, d.conn, d.ev_data, d.uri, endpoint, params,
+                                  d.msg, route_idx)
     res = Kernel._guarded_process(
         _WSRunPipeline(req, d.server.context.middlewares, terminal),
         d.server.context, req)
@@ -222,13 +226,13 @@ end
 @inline function _ws_match_dispatch(router::AbstractRouter, uri::AbstractString, k)
     matched = matchws(router, uri)
     matched === nothing && return nothing
-    return k(matched[1], matched[2])
+    return k(0, matched[1], matched[2])
 end
 
 function _ws_match_dispatch(router::StaticRouter, uri::AbstractString, k)
     clean = stripquery(uri)
     parts = Kernel._parts_for(Val(Kernel._has_ws_patterns(router.ws_routes)), clean)
-    return Kernel._scan_ws_match(router.ws_routes, clean, parts, k)
+    return Kernel._scan_ws_match_idx(router.ws_routes, clean, parts, k)
 end
 
 # --- WS Control Frames (Ping/Pong/Close) ---
@@ -322,6 +326,8 @@ end
     return Kernel.Tagged{Kernel.ReplyPayload}(j.tagged.id, Kernel.WSOrderedReply(msg))
 end
 
+@inline _ws_waiting(p::Kernel.WSPending)::Int = length(p.queue) - p.head + 1
+
 function _ws_enqueue_ordered!(server::AbstractServer, tagged::Kernel.Tagged{Kernel.Intent})
     conn_id = tagged.id
     p = get(server.runtime.ws_pending, conn_id, nothing)
@@ -329,7 +335,7 @@ function _ws_enqueue_ordered!(server::AbstractServer, tagged::Kernel.Tagged{Kern
         p = Kernel.WSPending()
         server.runtime.ws_pending[conn_id] = p
     end
-    if length(p.queue) + (p.running ? 1 : 0) >= server.config.queue_size
+    if _ws_waiting(p) + (p.running ? 1 : 0) >= server.config.queue_size
         Threads.atomic_add!(server.runtime.ws_dropped, UInt64(1))
         @log_warn "WebSocket message dropped: ordered queue full conn_id=$conn_id"
         return nothing
@@ -342,15 +348,25 @@ function _ws_enqueue_ordered!(server::AbstractServer, tagged::Kernel.Tagged{Kern
     return nothing
 end
 
+# Pop from the head index (no O(n) shift); compact consumed prefixes so the
+# backing vector stays bounded across long-lived connections.
 function _ws_submit_next!(server::AbstractServer, conn_id::Int, p::Kernel.WSPending)
-    while !isempty(p.queue)
-        tagged = popfirst!(p.queue)
+    while p.head <= length(p.queue)
+        tagged = p.queue[p.head]
+        p.head += 1
+        consumed = p.head - 1
+        if consumed * 2 >= length(p.queue)
+            deleteat!(p.queue, 1:consumed)
+            p.head = 1
+        end
         if submit!(server.executor, _WSOrderedJob(server, tagged))
             return nothing
         end
         Threads.atomic_add!(server.runtime.ws_dropped, UInt64(1))
         @log_warn "WebSocket message dropped: worker queue full conn_id=$conn_id"
     end
+    empty!(p.queue)
+    p.head = 1
     p.running = false
     delete!(server.runtime.ws_pending, conn_id)
     return nothing
@@ -472,22 +488,34 @@ end
 
 # --- WS Dispatch ---
 
-# WS dispatch hooks: `matchws` resolves endpoint + typed params (dynamic
-# Router); StaticRouter scans its typed table (trim-safe).
+# WS dispatch hooks: the route resolved at upgrade is cached on `WSConn` so
+# message and close callbacks never re-run `matchws`/param decoding. Dynamic
+# routers store the endpoint; StaticRouter stores route index + params and
+# recovers the concrete route/param types in the generated dispatch below.
 function ws_message(server::AbstractServer, router::AbstractRouter,
                     request::Kernel.Tagged{Kernel.Intent})
+    wsc = request.payload.conn
+    endpoint = wsc.cached_endpoint
+    if endpoint !== nothing
+        client = _ws_client(request.id, wsc, server, wsc.cached_params)
+        return call_ws_endpoint(endpoint, request, client)
+    end
     matched = matchws(router, request.payload.uri)
     matched === nothing && return nothing
     endpoint, params = matched
-    client = _ws_client(request.id, request.payload.conn, server, params)
+    client = _ws_client(request.id, wsc, server, params)
     return call_ws_endpoint(endpoint, request, client)
 end
 
 function ws_close(server::AbstractServer, router::AbstractRouter, conn_id::Int,
                   wsc::Kernel.WSConn)
-    matched = matchws(router, wsc.uri)
-    matched === nothing && return nothing
-    endpoint, params = matched
+    endpoint = wsc.cached_endpoint
+    params = wsc.cached_params
+    if endpoint === nothing
+        matched = matchws(router, wsc.uri)
+        matched === nothing && return nothing
+        endpoint, params = matched
+    end
     endpoint.on_close === nothing && return nothing
     try
         endpoint.on_close(_ws_client(conn_id, wsc, server, params))
@@ -511,6 +539,49 @@ end
     return nothing
 end
 
+# Typed dispatch by cached static route index: the params NamedTuple type comes
+# from the route's path type, keeping handlers and `WSClient{P,R}` concrete.
+@generated function _dispatch_ws_static(routes::Routes, idx::Int, request, server) where {Routes<:Tuple}
+    exprs = Any[]
+    for i in 1:length(Routes.parameters)
+        RT = Routes.parameters[i]
+        PT = RT.parameters[4]
+        ParamsT = Kernel._ws_params_nt_type(PT)
+        push!(exprs, quote
+            if idx == $i
+                params = request.payload.conn.cached_params::$(ParamsT)
+                client = _ws_client(request.id, request.payload.conn, server, params)
+                return _invoke_ws_static(routes[$i], request, client)
+            end
+        end)
+    end
+    push!(exprs, :(return nothing))
+    return Expr(:block, exprs...)
+end
+
+@generated function _dispatch_ws_static_close(routes::Routes, idx::Int, conn_id::Int,
+                                               wsc::Kernel.WSConn, server) where {Routes<:Tuple}
+    exprs = Any[]
+    for i in 1:length(Routes.parameters)
+        RT = Routes.parameters[i]
+        if RT.parameters[3] === Nothing
+            push!(exprs, :(idx == $i && return nothing))
+        else
+            PT = RT.parameters[4]
+            ParamsT = Kernel._ws_params_nt_type(PT)
+            push!(exprs, quote
+                if idx == $i
+                    params = wsc.cached_params::$(ParamsT)
+                    return _run_ws_close(routes[$i].on_close,
+                        _ws_client(conn_id, wsc, server, params))
+                end
+            end)
+        end
+    end
+    push!(exprs, :(return nothing))
+    return Expr(:block, exprs...)
+end
+
 @inline _scan_ws_msg(::Tuple{}, uri, parts, request, server) = nothing
 @inline function _scan_ws_msg(routes::Tuple, uri, parts, request, server)
     route = routes[1]
@@ -524,6 +595,11 @@ end
 
 function ws_message(server::AbstractServer, router::StaticRouter,
                     request::Kernel.Tagged{Kernel.Intent})
+    wsc = request.payload.conn
+    idx = wsc.route_idx
+    idx > 0 && return _dispatch_ws_static(router.ws_routes, idx, request, server)
+    # Fallback for manually registered / synthetic connections without a cached
+    # handshake route (tests and direct `ws_register!` callers).
     uri = request.payload.uri
     parts = Kernel._parts_for(Val(Kernel._has_ws_patterns(router.ws_routes)), uri)
     return _scan_ws_msg(router.ws_routes, uri, parts, request, server)
@@ -550,6 +626,8 @@ end
 end
 
 function ws_close(server::AbstractServer, router::StaticRouter, conn_id::Int, wsc::Kernel.WSConn)
+    idx = wsc.route_idx
+    idx > 0 && return _dispatch_ws_static_close(router.ws_routes, idx, conn_id, wsc, server)
     parts = Kernel._parts_for(Val(Kernel._has_ws_patterns(router.ws_routes)), wsc.uri)
     return _scan_ws_close(router.ws_routes, wsc.uri, parts, conn_id, wsc, server)
 end

@@ -10,8 +10,13 @@
     Owns the per-connection `state` (user data, released with the connection)
     and the handshake `request` (headers, DI services, remote address), so
     callbacks can receive a [`WSClient`](@ref) handle without re-parsing FFI
-    data. Guarded by `RunState.ws_lock` for the registry maps; `state` itself
-    is shared with handlers.
+    data. The route resolved at upgrade is cached on the connection so message
+    and close callbacks never re-run `matchws` or decode path parameters:
+    `route_idx` is the 1-based position in a `StaticRouter`'s route tuple (0
+    for other routers), `cached_endpoint` holds the resolved endpoint for
+    dynamic routers, and `cached_params` the route's typed `NamedTuple`.
+    Guarded by `RunState.ws_lock` for the registry maps; `state` itself is
+    shared with handlers.
 """
 mutable struct WSConn
     const uri::String
@@ -19,8 +24,15 @@ mutable struct WSConn
     const state::Dict{Symbol,Any}
     last_active::Float64
     closing::Bool
+    const route_idx::Int
+    const cached_endpoint::Any
+    const cached_params::Any
     WSConn(uri::String, request::Request, t::Float64=time(), closing::Bool=false) =
-        new(uri, request, Dict{Symbol,Any}(), t, closing)
+        new(uri, request, Dict{Symbol,Any}(), t, closing, 0, nothing, NamedTuple())
+    WSConn(uri::String, request::Request, route_idx::Int, cached_endpoint, cached_params,
+           t::Float64=time(), closing::Bool=false) =
+        new(uri, request, Dict{Symbol,Any}(), t, closing, route_idx,
+            cached_endpoint, cached_params)
 end
 
 # --- Message ---
@@ -121,11 +133,14 @@ end
 """
     WSPending — per-connection pending queue for ordered WebSocket dispatch.
 
-    `queue` holds messages waiting behind the in-flight job; `running` is true
-    while a job is submitted. Only the poll thread mutates it.
+    `queue` holds messages waiting behind the in-flight job with `head` as the
+    index of the next waiting entry (FIFO without O(n) `popfirst!` shifts;
+    consumed prefixes are compacted amortized). `running` is true while a job
+    is submitted. Only the poll thread mutates it.
 """
 mutable struct WSPending
     queue::Vector{Tagged{Intent}}
+    head::Int
     running::Bool
-    WSPending() = new(Tagged{Intent}[], false)
+    WSPending() = new(Tagged{Intent}[], 1, false)
 end

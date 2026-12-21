@@ -44,15 +44,25 @@ using Sockets
     end
 
     @testset "StaticRouter: typed params via @routes" begin
+        closed = Channel{Any}(1)
         router = @routes begin
             ws("/rooms/:id::Int", (msg, client) -> Message("static room=$(client.params.id)");
-               on_open = (req, client) -> true)
+               on_open = (req, client) -> true,
+               on_close = client -> put!(closed, client.params))
+            ws("/files/*rest", (msg, client) -> Message("static file $(client.params.rest)"))
         end
         app = App(router=router)
         with_server(app) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/rooms/7") do ws
                 HTTP.WebSockets.send(ws, "x")
                 @test String(HTTP.WebSockets.receive(ws)) == "static room=7"
+                HTTP.WebSockets.send(ws, "y")
+                @test String(HTTP.WebSockets.receive(ws)) == "static room=7"
+            end
+            @test take!(closed).id == 7
+            HTTP.WebSockets.open("ws://127.0.0.1:$port/files/a/b/c") do ws
+                HTTP.WebSockets.send(ws, "x")
+                @test String(HTTP.WebSockets.receive(ws)) == "static file a/b/c"
             end
         end
     end

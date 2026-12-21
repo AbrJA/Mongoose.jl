@@ -220,6 +220,21 @@ end
     return NamedTuple{_param_names(PT)}(m)
 end
 
+# Types of the captures `_match_path` yields for a path type (mirrors it in
+# `_ws_params_nt_type` so a cached `NamedTuple` can be type-asserted back).
+@inline _ws_param_types(::Type{PathEnd}) = ()
+@inline _ws_param_types(::Type{PathCons{Lit{S},Rest}}) where {S,Rest} = _ws_param_types(Rest)
+@inline _ws_param_types(::Type{PathCons{Cap{N,T},Rest}}) where {N,T,Rest} =
+    (T, _ws_param_types(Rest)...)
+@inline _ws_param_types(::Type{PathCons{Wild{N},PathEnd}}) where {N} = (String,)
+@inline _ws_param_types(::Type{PathCons{CatchAll,PathEnd}}) = ()
+
+function _ws_params_nt_type(::Type{PT}) where {PT}
+    names = _param_names(PT)
+    types = _ws_param_types(PT)
+    return NamedTuple{names, Tuple{types...}}
+end
+
 # Flat generated scan (like HTTP `_scan_fixed`): each branch calls `k` with
 # concrete types — a 4+-route union widens to Any and fails the trim verifier.
 @generated function _scan_ws_match(routes::Routes, clean, parts, k) where {Routes<:Tuple}
@@ -228,6 +243,21 @@ end
         push!(exprs, quote
             let m = _match_ws_static(routes[$i], clean, parts)
                 m === nothing || return k(routes[$i], m)
+            end
+        end)
+    end
+    push!(exprs, :(return nothing))
+    return Expr(:block, exprs...)
+end
+
+# Upgrade scan: same branches, also passing the 1-based route index so the
+# connection can cache its resolved route for message/close dispatch.
+@generated function _scan_ws_match_idx(routes::Routes, clean, parts, k) where {Routes<:Tuple}
+    exprs = Any[]
+    for i in 1:length(Routes.parameters)
+        push!(exprs, quote
+            let m = _match_ws_static(routes[$i], clean, parts)
+                m === nothing || return k($i, routes[$i], m)
             end
         end)
     end
