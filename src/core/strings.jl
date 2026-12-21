@@ -89,12 +89,70 @@ Return the URI path without the query string. Zero-allocation (returns a view).
     return SubString(uri, 1, len)
 end
 
+# --- Header validation (RFC 9110 §5.1/§5.5/§5.6.2) ---
+
+# tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
+#         "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
+@inline function _is_tchar(b::UInt8)::Bool
+    return (UInt8('0') <= b <= UInt8('9')) || (UInt8('A') <= b <= UInt8('Z')) ||
+           (UInt8('a') <= b <= UInt8('z')) ||
+           (b == UInt8('!') || b == UInt8('#') || b == UInt8('$') || b == UInt8('%') ||
+            b == UInt8('&') || b == UInt8('\'') || b == UInt8('*') || b == UInt8('+') ||
+            b == UInt8('-') || b == UInt8('.') || b == UInt8('^') || b == UInt8('_') ||
+            b == UInt8('`') || b == UInt8('|') || b == UInt8('~'))
+end
+
+# Header field-name: non-empty token.
+@inline function _valid_response_name(s::AbstractString)::Bool
+    isempty(s) && return false
+    @inbounds for i in 1:ncodeunits(s)
+        _is_tchar(codeunit(s, i)) || return false
+    end
+    return true
+end
+
+# Header field-value: HTAB is allowed; CR, LF, NUL and other CTLs / DEL are not.
+@inline function _valid_response_value(s::AbstractString)::Bool
+    @inbounds for i in 1:ncodeunits(s)
+        b = codeunit(s, i)
+        if b == 0x09
+            continue
+        elseif b < 0x20 || b == 0x7f
+            return false
+        end
+    end
+    return true
+end
+
+@inline _is_framing_header(name::AbstractString)::Bool =
+    _key_eq(name, "content-length") || _key_eq(name, "transfer-encoding")
+
+# A response header pair that is safe to emit; framing headers are transport-owned.
+@inline function _valid_response_header(k::AbstractString, v::AbstractString)::Bool
+    return _valid_response_name(k) && _valid_response_value(v) && !_is_framing_header(k)
+end
+
+@noinline function _invalid_response_header(k, v)
+    throw(ArgumentError("invalid response header $(repr(k)) => $(repr(v)): " *
+                        "name must be an RFC 9110 token, value must not contain " *
+                        "CR/LF/control characters, and Content-Length/" *
+                        "Transfer-Encoding are framed by the transport"))
+end
+
+function _validate_response_headers(headers::Vector{Pair{String,String}})
+    for (k, v) in headers
+        _valid_response_header(k, v) || _invalid_response_header(k, v)
+    end
+    return headers
+end
+
 # --- Header Formatting ---
 
 """
     formatheaders(headers) → String
 
 Serialize headers into Mongoose C library format: `"Key: Value\\r\\n"`.
+Invalid or transport-framed headers are dropped.
 """
 function formatheaders(headers::Vector{Pair{String,String}})::String
     isempty(headers) && return ""
@@ -107,10 +165,13 @@ end
     formatheaders(io, headers)
 
 Write the Mongoose header framing for `headers` into `io` — used to assemble a
-response header block in one buffer (no intermediate String).
+response header block in one buffer (no intermediate String). Fields that
+would smuggle bytes (CR/LF/CTLs invalid name/value, or framing headers) are
+skipped as a last line of defense.
 """
 @inline function formatheaders(io::IO, headers::Vector{Pair{String,String}})
     for (k, v) in headers
+        _valid_response_header(k, v) || continue
         print(io, k, ": ", v, "\r\n")
     end
     return io
@@ -224,6 +285,19 @@ Prevents CRLF injection, control characters, and excessive length.
         (b == 0x0d || b == 0x0a || b < 0x20) && return ""
     end
     return s
+end
+
+# RFC 6455 §4.1/§4.2.1: Sec-WebSocket-Key is the base64 encoding of a 16-byte
+# nonce: exactly 24 chars, 22 base64 alphabet chars followed by "==".
+function _valid_ws_key(s::AbstractString)::Bool
+    ncodeunits(s) == 24 || return false
+    @inbounds for i in 1:22
+        b = codeunit(s, i)
+        ok = (UInt8('A') <= b <= UInt8('Z')) || (UInt8('a') <= b <= UInt8('z')) ||
+             (UInt8('0') <= b <= UInt8('9')) || b == UInt8('+') || b == UInt8('/')
+        ok || return false
+    end
+    return codeunit(s, 23) == UInt8('=') && codeunit(s, 24) == UInt8('=')
 end
 
 """

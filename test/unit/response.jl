@@ -337,3 +337,38 @@ end
     @test occursin("HTTPError 599", msg)
     @test occursin("boom", msg)
 end
+
+@testset "Response header injection guard" begin
+    @test_throws ArgumentError Response(200, ["X-Bad" => "a\r\nX-Evil: 1"], "ok")
+    @test_throws ArgumentError Response(200, ["X-Bad\nX-Evil" => "1"], "ok")
+    @test_throws ArgumentError Response(200, ["X-Nul" => "a\0b"], "ok")
+    @test_throws ArgumentError Response(200, ["Bad Name" => "v"], "ok")
+    @test_throws ArgumentError Response(200, ["" => "v"], "ok")
+    @test_throws ArgumentError Response(200, ["Content-Length" => "5"], "ok")
+    @test_throws ArgumentError Response(200, ["Transfer-Encoding" => "chunked"], "ok")
+    @test_throws ArgumentError StreamResponse(w -> nothing, 200;
+        content_type="text/plain\r\nX-Evil: 1")
+    @test_throws ArgumentError StreamResponse(w -> nothing, 200;
+        headers=["X-A" => "b\nc"])
+
+    r = Response(200, ["X-Tab" => "a\tb", "X-Long" => repeat("a", 300)], "ok")
+    @test get(r.headers, "x-tab", nothing) == "a\tb"
+    @test length(get(r.headers, "x-long", "")) == 300
+
+    # Bypassing construction via `push!` cannot inject wire bytes: serialization
+    # skips invalid/framing fields (defense in depth).
+    bad = Response(200, Pair{String,String}[], "ok")
+    push!(bad.headers, "X-Bad" => "x\r\nX-Injected: 1")
+    push!(bad.headers, "Content-Length" => "999")
+    out = Mongoose.Kernel.formatheaders(bad.headers)
+    @test !occursin("X-Injected", out)
+    @test !occursin("Content-Length", out)
+    @test !occursin("X-Bad", out)
+
+    # Full response path: middleware-injected invalid header never reaches wire.
+    ok = Response(200, ["X-Fine" => "yes"], "ok")
+    push!(ok.headers, "X-Injected" => "v\r\nSet-Cookie: evil=1")
+    out2 = Mongoose.Kernel.formatheaders(ok.headers)
+    @test occursin("X-Fine: yes", out2)
+    @test !occursin("Set-Cookie", out2)
+end

@@ -53,3 +53,113 @@ end
     end
     @test opened[]
 end
+
+@testset "Ordered WebSocket dispatch" begin
+    @testset "Messages run in arrival order (default ws_ordered=true)" begin
+        started = Channel{Int}(16)
+        finished = Channel{Int}(16)
+        gate = Channel{Nothing}(1)
+        s = App(2)
+        ws!(s, "/ordered"; on_message = (msg, client) -> begin
+            n = parse(Int, msg.data)
+            put!(started, n)
+            n == 1 && take!(gate)
+            put!(finished, n)
+            return Message("r$n")
+        end)
+        with_server(s) do port
+            HTTP.WebSockets.open("ws://127.0.0.1:$port/ordered") do ws
+                HTTP.WebSockets.send(ws, "1")
+                @test timedwait(() -> isready(started), 3.0) == :ok
+                @test take!(started) == 1
+                HTTP.WebSockets.send(ws, "2")
+                sleep(0.2)
+                @test !isready(started)         # second waits behind the first
+                put!(gate, nothing)
+                @test String(HTTP.WebSockets.receive(ws)) == "r1"
+                @test take!(finished) == 1
+                @test timedwait(() -> isready(started), 3.0) == :ok
+                @test take!(started) == 2
+                @test take!(finished) == 2
+                @test String(HTTP.WebSockets.receive(ws)) == "r2"
+            end
+        end
+    end
+
+    @testset "No-reply handler still releases the next message" begin
+        started = Channel{Int}(16)
+        gate = Channel{Nothing}(1)
+        s = App(2)
+        ws!(s, "/ordered-none"; on_message = (msg, client) -> begin
+            n = parse(Int, msg.data)
+            put!(started, n)
+            if n == 1
+                take!(gate)
+                return nothing
+            end
+            return Message("r$n")
+        end)
+        with_server(s) do port
+            HTTP.WebSockets.open("ws://127.0.0.1:$port/ordered-none") do ws
+                HTTP.WebSockets.send(ws, "1")
+                @test take!(started) == 1
+                HTTP.WebSockets.send(ws, "2")
+                sleep(0.2)
+                @test !isready(started)
+                put!(gate, nothing)
+                @test String(HTTP.WebSockets.receive(ws)) == "r2"
+                @test take!(started) == 2
+            end
+        end
+    end
+
+    @testset "ws_ordered=false keeps concurrent dispatch" begin
+        started = Channel{Int}(16)
+        gate = Channel{Nothing}(1)
+        s = App(2; ws_ordered=false)
+        ws!(s, "/unordered"; on_message = (msg, client) -> begin
+            n = parse(Int, msg.data)
+            put!(started, n)
+            n == 1 && take!(gate)
+            return Message("r$n")
+        end)
+        with_server(s) do port
+            HTTP.WebSockets.open("ws://127.0.0.1:$port/unordered") do ws
+                HTTP.WebSockets.send(ws, "1")
+                @test take!(started) == 1
+                HTTP.WebSockets.send(ws, "2")
+                @test timedwait(() -> isready(started), 3.0) == :ok
+                @test take!(started) == 2  # ran while first is blocked
+                put!(gate, nothing)
+                got = Set([String(HTTP.WebSockets.receive(ws)),
+                           String(HTTP.WebSockets.receive(ws))])
+                @test got == Set(["r1", "r2"])
+            end
+        end
+    end
+end
+
+@testset "WS handshake validation (RFC 6455 §4.2.1)" begin
+    s = App()
+    ws!(s, "/ws"; on_message = (msg, client) -> Message(msg.data))
+    with_server(s) do port
+        function handshake(extra::String)
+            sock = Sockets.connect("127.0.0.1", port)
+            write(sock, "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n" *
+                        "Connection: Upgrade\r\n" * extra * "\r\n")
+            head = String(readuntil(sock, "\r\n\r\n"))
+            close(sock)
+            return head
+        end
+        key = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        r8 = handshake("Sec-WebSocket-Version: 8\r\n" * key)
+        @test startswith(r8, "HTTP/1.1 426")
+        @test occursin("Sec-WebSocket-Version: 13", r8)
+        rnov = handshake(key)
+        @test startswith(rnov, "HTTP/1.1 400")
+        rbad = handshake("Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: not-a-key\r\n")
+        @test startswith(rbad, "HTTP/1.1 400")
+        rok = handshake("Sec-WebSocket-Version: 13\r\n" * key)
+        @test startswith(rok, "HTTP/1.1 101")
+    end
+end

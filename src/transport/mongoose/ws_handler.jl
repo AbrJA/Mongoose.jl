@@ -102,6 +102,16 @@ function ws_upgrade!(server, conn, ev_data, uri, endpoint, msg, req,
         return WS_UPGRADED
     end
 
+    # RFC 6455 §4.2.1: require version 13 and a valid 16-byte base64 key.
+    version = get(headers, "sec-websocket-version", nothing)
+    version === nothing &&
+        return Response(400, Pair{String,String}[], "Bad Request")
+    strip(version) == "13" ||
+        return Response(426, Pair{String,String}["Sec-WebSocket-Version" => "13"],
+                        "Upgrade Required")
+    Kernel._valid_ws_key(strip(headers["sec-websocket-key"])) ||
+        return Response(400, Pair{String,String}[], "Bad Request")
+
     if !isempty(endpoint.allowed_origins)
         origin = get(headers, "origin", "")
         if !any(o -> o == origin, endpoint.allowed_origins)
@@ -273,10 +283,11 @@ function on_ws_message(server::AbstractServer, conn::MgConnection, ev_data::Ptr{
     wsc === nothing && return
 
     if server.executor isa AsyncExecutor
-        exec = server.executor
         server.runtime.connections[conn_id] = conn
         tagged = Kernel.Tagged(conn_id, Kernel.Intent(ws_msg, wsc.uri, wsc))
-        if !submit!(exec, () -> invoke_ws(server, tagged))
+        if server.config.ws_ordered
+            _ws_enqueue_ordered!(server, tagged)
+        elseif !submit!(server.executor, () -> invoke_ws(server, tagged))
             @log_warn "WebSocket message dropped: worker queue full conn_id=$conn_id"
         end
     else
@@ -286,6 +297,71 @@ function on_ws_message(server::AbstractServer, conn::MgConnection, ev_data::Ptr{
             send_ws_frame!(conn, result.payload)
         end
     end
+end
+
+# --- Ordered WebSocket dispatch (per-connection FIFO; poll thread only) ---
+# One handler job in flight per connection; the next message is submitted only
+# after the poll thread has sent the previous reply (RFC 6455 §5.4 ordering).
+
+struct _WSOrderedJob{S,T} <: Function
+    server::S
+    tagged::T
+end
+
+@inline function (j::_WSOrderedJob)()
+    msg::Union{Nothing,Message} = nothing
+    try
+        r = invoke_ws(j.server, j.tagged)
+        if r isa Kernel.Tagged{Kernel.ReplyPayload} && r.payload isa Message
+            msg = r.payload
+        end
+    catch e
+        @log_error "WebSocket message error uri=$(j.tagged.payload.uri)" e catch_backtrace()
+    end
+    # Always returns a completion marker so a failure cannot stall the queue.
+    return Kernel.Tagged{Kernel.ReplyPayload}(j.tagged.id, Kernel.WSOrderedReply(msg))
+end
+
+function _ws_enqueue_ordered!(server::AbstractServer, tagged::Kernel.Tagged{Kernel.Intent})
+    conn_id = tagged.id
+    p = get(server.runtime.ws_pending, conn_id, nothing)
+    if p === nothing
+        p = Kernel.WSPending()
+        server.runtime.ws_pending[conn_id] = p
+    end
+    if length(p.queue) + (p.running ? 1 : 0) >= server.config.queue_size
+        Threads.atomic_add!(server.runtime.ws_dropped, UInt64(1))
+        @log_warn "WebSocket message dropped: ordered queue full conn_id=$conn_id"
+        return nothing
+    end
+    push!(p.queue, tagged)
+    if !p.running
+        p.running = true
+        _ws_submit_next!(server, conn_id, p)
+    end
+    return nothing
+end
+
+function _ws_submit_next!(server::AbstractServer, conn_id::Int, p::Kernel.WSPending)
+    while !isempty(p.queue)
+        tagged = popfirst!(p.queue)
+        if submit!(server.executor, _WSOrderedJob(server, tagged))
+            return nothing
+        end
+        Threads.atomic_add!(server.runtime.ws_dropped, UInt64(1))
+        @log_warn "WebSocket message dropped: worker queue full conn_id=$conn_id"
+    end
+    p.running = false
+    delete!(server.runtime.ws_pending, conn_id)
+    return nothing
+end
+
+# Called on the poll thread after an ordered message completed (reply sent).
+function _ws_finish_message!(server::AbstractServer, conn_id::Int)
+    p = get(server.runtime.ws_pending, conn_id, nothing)
+    p === nothing && return nothing
+    _ws_submit_next!(server, conn_id, p)
+    return nothing
 end
 
 # --- Connection Close ---
@@ -300,6 +376,7 @@ function on_connection_close(server::AbstractServer, conn::MgConnection, ::Ptr{C
         delete!(server.runtime.ws_gen_ids, conn)
         id
     end
+    conn_id != 0 && delete!(server.runtime.ws_pending, conn_id)
     conn_id != 0 && close_ws!(server, conn_id)
     filter!(kv -> kv.second != conn, server.runtime.connections)
     # Abort any active stream on this connection: unblocks the producer.
@@ -308,6 +385,7 @@ function on_connection_close(server::AbstractServer, conn::MgConnection, ::Ptr{C
 end
 
 function close_ws!(server::AbstractServer, conn_id::Int)
+    delete!(server.runtime.ws_pending, conn_id)
     entry = lock(server.runtime.ws_lock) do
         pop!(server.runtime.ws_clients, conn_id, nothing)
     end

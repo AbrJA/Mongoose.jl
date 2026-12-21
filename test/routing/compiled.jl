@@ -74,9 +74,9 @@ const ERRORS = Dict{Int,Response}()
         (:get,    "/foo/bar/baz"),                  # bare catch-all
         (:get,    "/nope"),                         # 404
         (:post,   "/users/42"),                     # 405 (route has other methods)
-        (:head,   "/users/42"),                     # 405: no auto-HEAD
-        (:head,   "/org/julia/repo/mongoose"),      # 405: no auto-HEAD
-        (:head,   "/files/x/y.txt"),                # 405: no auto-HEAD
+        (:head,   "/users/42"),                     # auto-HEAD → GET route
+        (:head,   "/org/julia/repo/mongoose"),      # auto-HEAD → GET route
+        (:head,   "/files/x/y.txt"),                # auto-HEAD → GET route
         (:get,    "/search?q=hello&page=1"),        # query + fixed
         (:get,    "/scop"),                         # route-scoped middleware
         (:get,    "/health//"),                     # trailing slashes (keepempty)
@@ -234,13 +234,15 @@ end
         resp = HTTP.request("POST", "http://127.0.0.1:$port/users/42"; status_exception=false)
         @test resp.status == 405
 
-        # HEAD is served only by an explicit head! route: /users/42 is GET-only,
-        # so HEAD answers 405 with an Allow header that lists no HEAD.
+        # Auto-HEAD: /users/42 is GET-only; HEAD reuses the GET handler with
+        # the body suppressed, and 405 Allow lists HEAD whenever GET exists.
         resp = HTTP.head("http://127.0.0.1:$port/users/42"; status_exception=false)
-        @test resp.status == 405
-        allow = HTTP.header(resp, "Allow")
+        @test resp.status == 200
+        @test isempty(resp.body)
+        allow = HTTP.header(HTTP.request("POST", "http://127.0.0.1:$port/users/42";
+                                         status_exception=false), "Allow")
         @test occursin("GET", allow)
-        @test !occursin("HEAD", allow)
+        @test occursin("HEAD", allow)
     end
 end
 

@@ -19,8 +19,8 @@
     parametric routes resolve in registration order, the `"*"` catch-all is
     the final fallback, missing methods produce 405, and an unparseable typed
     capture produces 400; unrecognized method tokens produce `501 Not
-    Implemented`. HEAD is served only by an explicit `head!` route (no
-    auto-HEAD fallback).
+    Implemented`. HEAD prefers an explicit `head!` route and otherwise falls
+    back to the GET endpoint (auto-HEAD, RFC 9110 §9.1).
 """
 
 # --- Prebuilt 0-arity terminal: calls a handler with a baked concrete type ---
@@ -83,8 +83,8 @@ end
 @inline _bake_slot(::Nothing) = nothing
 @inline _bake_slot(ep::Endpoint) = _bake_action(ep)
 
-# HEAD slot: served only by an explicit `head!` route — there is no auto-HEAD
-# fallback, so a GET-only route answers 405 for HEAD.
+# HEAD slot: explicit `head!` only. Auto-HEAD falls back to the GET terminal in
+# `_compiled_terminal` (two-pass: explicit HEAD wins, else GET serves HEAD).
 @inline _bake_head_slot(ep::Endpoint, ::Any) = _bake_action(ep)
 @inline _bake_head_slot(::Nothing, ::Any) = nothing
 
@@ -100,7 +100,7 @@ end
 end
 @inline _bake_param_slot(::Nothing, ::Type) = nothing
 
-# Parametric HEAD slot: explicit `head!` routes only (no auto-HEAD fallback).
+# Parametric HEAD slot: explicit `head!` only (auto-HEAD uses the GET slot).
 @inline _bake_param_head_slot(ep::Endpoint, ::Union{Nothing,Endpoint}, ::Type{P}) where {P} =
     _bake_param_slot(ep, P)
 @inline _bake_param_head_slot(::Nothing, ::Union{Nothing,Endpoint}, ::Type) = nothing
@@ -416,6 +416,18 @@ end
     return _param_action(node, method, p)
 end
 
+# Explicit-HEAD scan: first path-matching node that actually carries a `head!`
+# slot (skips GET-only matches so an explicit HEAD route later still wins).
+@inline _scan_head_explicit(::Tuple{}, clean::AbstractString) = nothing
+@inline function _scan_head_explicit(chain::Tuple, clean::AbstractString)
+    node = chain[1]
+    if node.head !== nothing
+        p = _walk_segs(node, clean)
+        p === nothing || return node.head(p)
+    end
+    return _scan_head_explicit(Base.tail(chain), clean)
+end
+
 """
     _compiled_terminal(d, method, clean) → callable
 
@@ -427,6 +439,20 @@ registration order, then the `"*"` catch-all; no match yields the pre-built
 @inline function _compiled_terminal(d::CompiledDispatch, method::Symbol,
                                     clean::AbstractString)
     method === :unknown && return TERM_501
+    if method === :head
+        # Two-pass auto-HEAD: explicit HEAD endpoint wins; otherwise GET serves
+        # HEAD (the response body is suppressed by the core pipeline).
+        p = get(d.fixed, clean, nothing)
+        if p !== nothing
+            p.head !== nothing && return p.head
+            return _compiled_terminal(d, :get, clean)
+        end
+        t = _scan_head_explicit(d.chain, clean)
+        t === nothing || return t
+        w = d.wildcard
+        (w !== nothing && w.head !== nothing) && return w.head
+        return _compiled_terminal(d, :get, clean)
+    end
     p = get(d.fixed, clean, nothing)
     p !== nothing && return _action(p, method)
     t = _scan(d.chain, method, clean)

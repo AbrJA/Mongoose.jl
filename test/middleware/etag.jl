@@ -78,10 +78,10 @@ end
         text("etag me")
     end
     route!(s, :get, "/get-only") do req
-        text("no head here")
+        text("auto head here")
     end
-    # HEAD must be registered explicitly (no auto-HEAD fallback); mirroring
-    # the GET body means it validates the same representation.
+    # Explicit head! route (overrides auto-HEAD); mirroring the GET body
+    # validates the same representation.
     route!(s, :head, "/data") do req
         text("etag me")
     end
@@ -106,11 +106,13 @@ end
         @test HTTP.header(r3, "ETag") == tag
         @test HTTP.header(r3, "Content-Length") == "0"
 
-        # A GET-only route answers 405 on HEAD, with Allow naming GET only.
+        # Auto-HEAD: a GET-only route serves HEAD through the GET handler with
+        # the same ETag and an empty body.
+        g4 = HTTP.get("http://127.0.0.1:$port/get-only"; status_exception=false)
         r4 = HTTP.head("http://127.0.0.1:$port/get-only"; status_exception=false)
-        @test r4.status == 405
-        @test occursin("GET", HTTP.header(r4, "Allow"))
-        @test !occursin("HEAD", HTTP.header(r4, "Allow"))
+        @test r4.status == 200
+        @test isempty(r4.body)
+        @test HTTP.header(r4, "ETag") == HTTP.header(g4, "ETag")
     end
 end
 

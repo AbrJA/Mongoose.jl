@@ -228,20 +228,33 @@ end
 # --- HEAD body semantics (RFC 9110 §3.1) ---
 
 """
+    _head_response(result)
+
+A `HEAD` response carries no body (RFC 9110 §9.3.2). `Response` gets its body
+dropped; a `StreamResponse` becomes an empty buffered response carrying its
+Content-Type (no streaming on HEAD). Other results pass through unchanged.
+The response is then framed by mongoose's native machinery, so no
+`Content-Length` header is set here (known C-helper limitation).
+"""
+_head_response(result) = result
+_head_response(result::Response) =
+    isempty(result.body) ? result : _unchecked_response(result.status, result.headers, "")
+function _head_response(result::StreamResponse)
+    h = result.headers
+    if get(h, "content-type", nothing) === nothing
+        ct = _valid_response_value(result.content_type) ? result.content_type : "application/octet-stream"
+        h = mergeheaders(h, ["Content-Type" => ct])
+    end
+    return _unchecked_response(result.status, h, "")
+end
+
+"""
     _apply_head_semantics(result)
 
-A `HEAD` response carries no body. If an explicit `HEAD` endpoint returns a
-body from its handler, the transport drops it here before the response reaches
-the wire; the (empty) response is then framed by mongoose's native machinery,
-so no `Content-Length` header is set by this function (hand-writing it would
-duplicate mongoose's own and force a non-native frame). Non-`Response`
-(streaming) results and already bodyless responses pass through unchanged.
+Apply HEAD body suppression directly (used by the transport after `process`;
+`process` itself already applies it for every transport).
 """
-function _apply_head_semantics(result)
-    result isa Response || return result
-    isempty(result.body) && return result
-    return Response(result.status, result.headers, "")
-end
+_apply_head_semantics(result) = _head_response(result)
 
 """
     process(ctx::RequestContext, request) → Response

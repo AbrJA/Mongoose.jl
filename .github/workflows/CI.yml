@@ -85,6 +85,13 @@ jobs:
               (r.status == 200 && occursin("hello", String(r.body))) || return 1
               client(:get, "/api/users/7").body == "user 7" || return 2
               client(:get, "/missing").status == 404 || return 3
+              client(:head, "/api/users/7").status == 200 || return 4
+              try
+                  Response(200, ["X-Bad" => "a\r\nb"], "x")
+                  return 5
+              catch e
+                  e isa ArgumentError || return 5
+              end
               return 0
           end
           @main

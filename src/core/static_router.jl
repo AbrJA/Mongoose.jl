@@ -261,16 +261,17 @@ end
         M = RT.parameters[1]
         push!(exprs, quote
             if clean == routes[$i].path
+                path_hit = true
                 if method === $(QuoteNode(M))
                     return (k(routes[$i], ()), true, mask)
                 else
-                    mask |= $(UInt8(_method_bit(M)))
+                    mask |= $(UInt8(_method_bit(M) | (M === :get ? 0x40 : 0x00)))
                 end
             end
         end)
     end
-    push!(exprs, :(return (nothing, false, mask)))
-    return Expr(:block, exprs...)
+    push!(exprs, :(return (nothing, path_hit, mask)))
+    return Expr(:block, :(path_hit = false), exprs...)
 end
 
 # First pattern that matches and serves the method wins; parse failure flags 400.
@@ -290,7 +291,7 @@ end
                     if method === $(QuoteNode(M))
                         return (k(routes[$i], params), mask, parse_failed)
                     else
-                        mask |= $(UInt8(_method_bit(M)))
+                        mask |= $(UInt8(_method_bit(M) | (M === :get ? 0x40 : 0x00)))
                     end
                 end
             end
@@ -312,7 +313,7 @@ end
             if method === $(QuoteNode(M))
                 return (k(routes[$i], ()), mask)
             else
-                mask |= $(UInt8(_method_bit(M)))
+                mask |= $(UInt8(_method_bit(M) | (M === :get ? 0x40 : 0x00)))
             end
         end)
     end
@@ -361,6 +362,34 @@ end
 function _dispatch_static(router::StaticRouter, ctx::RequestContext, req::Request)
     method = _match_method(req.method)
     method === :unknown && return _not_implemented_static(ctx, req)
+    if method === :head
+        explicit = _dispatch_static_explicit_head(router, ctx, req)
+        explicit === nothing || return explicit
+        return _dispatch_static_for(router, ctx, req, :get)
+    end
+    return _dispatch_static_for(router, ctx, req, method)
+end
+
+# Explicit-HEAD pass (two-pass auto-HEAD): fixed path shadows patterns/wildcard;
+# otherwise the first matching HEAD route (including catch-all) wins. Returns
+# `nothing` when no explicit HEAD route matches so the GET dispatch runs.
+function _dispatch_static_explicit_head(router::StaticRouter, ctx::RequestContext, req::Request)
+    clean = stripquery(req.uri)
+    parts = _parts_for(Val(_has_patterns(router.routes)), clean)
+    k = (route, params) -> _invoke_static(route, ctx, req, params)
+
+    res, fixed_hit, _ = _scan_fixed(router.routes, :head, clean, parts, UInt8(0), k)
+    res === nothing || return res
+    fixed_hit && return nothing
+
+    res, _, _ = _scan_pattern(router.routes, :head, parts, UInt8(0), k)
+    res === nothing || return res
+    res, _ = _scan_catchall(router.routes, :head, parts, UInt8(0), k)
+    return res
+end
+
+function _dispatch_static_for(router::StaticRouter, ctx::RequestContext, req::Request,
+                              method::Symbol)
     clean = stripquery(req.uri)
     parts = _parts_for(Val(_has_patterns(router.routes)), clean)
     k = (route, params) -> _invoke_static(route, ctx, req, params)
@@ -393,6 +422,29 @@ function matchroute(router::StaticRouter, method::Symbol, path::AbstractString):
     m = _match_method(method)
     m === :unknown && return MethodNotImplemented()
     clean = stripquery(path)
+    if m === :head
+        explicit = _matchroute_static_explicit_head(router, clean)
+        explicit === nothing || return explicit
+        return _matchroute_static_for(router, :get, clean)
+    end
+    return _matchroute_static_for(router, m, clean)
+end
+
+function _matchroute_static_explicit_head(router::StaticRouter, clean::AbstractString)::Union{Nothing,Matched}
+    parts = _parts_for(Val(_has_patterns(router.routes)), clean)
+    k = (route, params) -> _matched_result(route, params)
+
+    res, fixed_hit, _ = _scan_fixed(router.routes, :head, clean, parts, UInt8(0), k)
+    res === nothing || return res
+    fixed_hit && return nothing
+
+    res, _, _ = _scan_pattern(router.routes, :head, parts, UInt8(0), k)
+    res === nothing || return res
+    res, _ = _scan_catchall(router.routes, :head, parts, UInt8(0), k)
+    return res
+end
+
+function _matchroute_static_for(router::StaticRouter, m::Symbol, clean::AbstractString)::RouteResult
     parts = _parts_for(Val(_has_patterns(router.routes)), clean)
     k = (route, params) -> _matched_result(route, params)
 

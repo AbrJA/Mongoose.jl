@@ -79,7 +79,7 @@ end
         @test resp.status == 204 && isempty(resp.body)
     end
 
-    @testset "HEAD without an explicit route is 405 (generic & frozen)" begin
+    @testset "HEAD without an explicit route falls back to GET (generic & frozen)" begin
         for frozen in (false, true)
             r = Router()
             route!(r, :get, "/dict", req -> Dict("k" => 1))
@@ -91,11 +91,15 @@ end
             gresp = Mongoose.process(Mongoose.RequestContext(r; errors=rs),
                 Request(:get, "/dict", Dict{String,String}(), Pair{String,String}[], ""))
 
-            # No auto-HEAD fallback: HEAD on a GET-only route is 405 and the
-            # Allow header names only the methods the route serves.
+            # Auto-HEAD: the GET handler serves HEAD at the seam (the transport
+            # suppresses the body); Allow lists HEAD whenever GET exists.
             @test gresp.status == 200
-            @test resp.status == 405
-            @test get(resp.headers, "allow", "") == "GET"
+            @test resp.status == 200
+            @test resp.body == gresp.body
+
+            mm = Mongoose.matchroute(r, :post, "/dict")
+            @test mm isa Mongoose.MethodMismatch
+            @test Mongoose.Kernel.allow_from_bitmask(mm.allowed) == "GET, HEAD"
         end
     end
 

@@ -36,7 +36,7 @@
 
         r = client(:put, "/hello")
         @test r.status == 405
-        @test get(r.headers, "allow", "") == "GET"
+        @test get(r.headers, "allow", "") == "GET, HEAD"
     end
 
     @testset "Typed param mismatch falls through" begin
@@ -69,7 +69,7 @@
         @test String(client(:get, "/users/7").body) == "pattern:7"
         r = client(:put, "/users/me")
         @test r.status == 405
-        @test get(r.headers, "allow", "") == "GET, POST"
+        @test get(r.headers, "allow", "") == "GET, POST, HEAD"
     end
 
     @testset "Pattern order: first match wins" begin
@@ -91,7 +91,7 @@
         @test String(client(:get, "/anything/else").body) == "fallback"
         r = client(:post, "/anything")            # catch-all is GET-only
         @test r.status == 405
-        @test get(r.headers, "allow", "") == "GET"
+        @test get(r.headers, "allow", "") == "GET, HEAD"
     end
 
     @testset "Route-scoped middleware" begin
@@ -134,7 +134,7 @@
         @test m.params == (5,)
         @test Mongoose.matchroute(plain, :get, "/nope") isa Mongoose.NoMatch
         @test Mongoose.matchroute(plain, :put, "/hello") isa Mongoose.MethodMismatch
-        @test Mongoose.matchroute(plain, :put, "/hello").allowed == 0x01
+        @test Mongoose.matchroute(plain, :put, "/hello").allowed == 0x41  # GET | HEAD
     end
 
     @testset "Registration is closed; WS unsupported" begin

@@ -98,6 +98,7 @@ struct ServerConfig
     max_connections::Int
     workers::Int
     queue_size::Int
+    ws_ordered::Bool
 
     function ServerConfig(;
                           poll_timeout_ms::Integer=1,
@@ -113,7 +114,8 @@ struct ServerConfig
                           max_bg_tasks::Integer=0,
                           max_connections::Integer=0,
                           workers::Integer=0,
-                          queue_size::Integer=1024)
+                          queue_size::Integer=1024,
+                          ws_ordered::Bool=true)
         max_body_bytes > 0 || throw(ServerError("max_body_bytes must be > 0"))
         max_body_bytes <= C_RECV_CEILING_BYTES ||
             throw(ServerError("max_body_bytes must be <= $C_RECV_CEILING_BYTES bytes " *
@@ -139,7 +141,8 @@ struct ServerConfig
         new(Int(poll_timeout_ms), Int(max_body_bytes), Int(drain_timeout_ms),
             Int(request_timeout_ms), Int(ws_max_frame_bytes), Int(ws_idle_timeout_ms),
             Int(header_timeout_ms), Int(body_timeout_ms), Int(max_header_bytes),
-            Int(send_buffer_bytes), bg_cap, Int(max_connections), Int(workers), Int(queue_size))
+            Int(send_buffer_bytes), bg_cap, Int(max_connections), Int(workers), Int(queue_size),
+            Bool(ws_ordered))
     end
 end
 
@@ -162,6 +165,7 @@ mutable struct RunState
     tls::Union{Nothing,TLSConfig}
     ws_clients::Dict{Int,Kernel.WSConn}
     ws_gen_ids::Dict{Ptr{Cvoid},Int}     # connection pointer → generation id (WS)
+    ws_pending::Dict{Int,Kernel.WSPending}  # ordered WS dispatch FIFOs (poll thread)
     ws_lock::Threads.SpinLock     # guards ws_clients/ws_gen_ids
     id_seq::Threads.Atomic{UInt64}       # X-Request-Id sequence
     conn_seq::Threads.Atomic{UInt64}     # Connection id sequence (HTTP async + WS)
@@ -178,7 +182,7 @@ mutable struct RunState
 end
 
 RunState() = RunState(Threads.Atomic{Bool}(false), nothing, nothing, Manager(empty=true), nothing,
-    Dict{Int,Kernel.WSConn}(), Dict{Ptr{Cvoid},Int}(), Threads.SpinLock(),
+    Dict{Int,Kernel.WSConn}(), Dict{Ptr{Cvoid},Int}(), Dict{Int,Kernel.WSPending}(), Threads.SpinLock(),
     Threads.Atomic{UInt64}(0), Threads.Atomic{UInt64}(0),
     Dict{Int,MgConnection}(), Dict{Int,ActiveStream}(),
     Dict{Ptr{Cvoid},Float64}(), Dict{Ptr{Cvoid},Float64}(), Dict{Ptr{Cvoid},Float64}(),
@@ -272,6 +276,7 @@ end
     | `request_timeout_ms`   | `0`                | Per-request timeout (0 = disabled)     |
     | `ws_max_frame_bytes`   | `MAX_BODY_BYTES`   | Max WebSocket frame size               |
     | `ws_idle_timeout_ms`   | `0`                | WS idle timeout (0 = disabled)         |
+    | `ws_ordered`           | `true`             | Per-connection ordered WS dispatch      |
     | `header_timeout_ms`    | `0`                | Close conns without complete headers   |
     | `body_timeout_ms`      | `0`                | Max time to receive a request body     |
     | `max_header_bytes`     | `64 KiB`           | Max request header size (0 = unlimited)|
@@ -330,6 +335,7 @@ function App(executor::AbstractExecutor;
              request_timeout_ms::Integer=0,
              ws_max_frame_bytes::Integer=MAX_BODY_BYTES,
              ws_idle_timeout_ms::Integer=0,
+             ws_ordered::Bool=true,
              header_timeout_ms::Integer=0,
              body_timeout_ms::Integer=0,
              max_header_bytes::Integer=DEFAULT_MAX_HEADER_BYTES,
@@ -350,7 +356,7 @@ function App(executor::AbstractExecutor;
         poll_timeout_ms, max_body_bytes, drain_timeout_ms, request_timeout_ms,
         ws_max_frame_bytes, ws_idle_timeout_ms, header_timeout_ms, body_timeout_ms,
         max_header_bytes, send_buffer_bytes, max_bg_tasks, max_connections,
-        workers=w, queue_size=q)
+        workers=w, queue_size=q, ws_ordered)
 
     for code in keys(errors)
         (100 <= code <= 599) || throw(ServerError("Error status code must be in [100,599], got $code"))

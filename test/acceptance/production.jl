@@ -239,12 +239,12 @@ const CLOSE = ["Connection" => "close"]
         progress("Frozen router guardrails + request id")
         @testset "HTTP semantics: 405 Allow + raw chunked" begin
             # RFC 9110 §15.5.6: 405 must carry the Allow header. (/api/quote is
-            # GET-only — with no auto-HEAD fallback, Allow names GET but not HEAD.)
+            # GET-only — auto-HEAD implies HEAD in Allow.)
             r = HTTP.request("POST", "$base/api/quote"; status_exception=false,
                 headers=AUTH, read_idle_timeout=10)
             @test r.status == 405
             allow = HTTP.header(r, "Allow")
-            @test occursin("GET", allow) && !occursin("HEAD", allow)
+            @test occursin("GET", allow) && occursin("HEAD", allow)
 
             # RFC 9112 §7.1: mongoose de-chunks in place; the adapter never
             # re-decodes. Raw-socket probes are omitted (wedging risk).

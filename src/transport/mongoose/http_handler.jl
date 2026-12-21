@@ -65,8 +65,28 @@ function on_headers(server::AbstractServer, conn::MgConnection, ev_data::Ptr{Cvo
         return nothing
     end
 
+    # RFC 9110 §10.1.1: answer `Expect: 100-continue` so clients send the body
+    # without waiting for a timeout (mongoose emits no interim response).
+    expect_ptr = mg_http_get_header_ptr(ev_data, "Expect")
+    if expect_ptr != C_NULL
+        expect = _mg_header_value(expect_ptr)
+        has_body = mg_http_get_header_ptr(ev_data, "Content-Length") != C_NULL ||
+                   mg_http_get_header_ptr(ev_data, "Transfer-Encoding") != C_NULL
+        if has_body && Kernel._has_token(expect, "100-continue")
+            mg_send(conn, _CONTINUE_100_BYTES)
+        end
+    end
+
     server.runtime.awaiting_body[conn] = time()
     return nothing
+end
+
+const _CONTINUE_100_BYTES = collect(codeunits("HTTP/1.1 100 Continue\r\n\r\n"))
+
+@inline function _mg_header_value(ptr::Ptr{MgStr})::String
+    s = unsafe_load(ptr)
+    (s.buf == C_NULL || s.len == 0) && return ""
+    return unsafe_string(s.buf, Int(s.len))
 end
 
 # Copy-on-write: errorresponse may return shared DEFAULT_* responses.
@@ -74,7 +94,7 @@ end
     get(res.headers, key, nothing) === nothing || return res
     h = copy(res.headers)
     push!(h, key => value)
-    return Response(res.status, h, res.body)
+    return Kernel._unchecked_response(res.status, h, res.body)
 end
 
 # --- Request ID resolution ---
@@ -290,7 +310,7 @@ function _http_job(server::AbstractServer, id::Int, req::Request)
             # concrete in this frame, so no abstract Function is shipped.
             return Kernel.Tagged{Kernel.ReplyPayload}(id, _prepare_stream(res))
         end
-        resp = mergeheaders(res, ["X-Request-Id" => rid])
+        resp = Kernel._unchecked_add_header(res, "X-Request-Id", rid)
         return Kernel.Tagged{Kernel.ReplyPayload}(id, _echo_conn_close!(resp, req))
     catch e
         # Anything outside the handler's own try (post-processing) still gets a
@@ -334,8 +354,9 @@ end
 
 function invoke_http(server::AbstractServer, req::Request)
     res = process(server.context, req)
-    # HEAD must not carry a body (RFC 9110 §3.1); strip, mongoose frames CL:0.
-    if req.method === :head && res isa Response
+    # HEAD must not carry a body (RFC 9110 §9.3.2); strip, mongoose frames CL:0.
+    # Streams become an empty buffered response carrying the content type.
+    if req.method === :head
         return Kernel._apply_head_semantics(res)
     end
     return res

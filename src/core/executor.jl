@@ -42,7 +42,7 @@ struct StreamStart
 end
 
 """Payloads that can travel through an executor's reply queue."""
-const ReplyPayload = Union{Message,Response,StreamStart}
+const ReplyPayload = Union{Message,WSOrderedReply,Response,StreamStart}
 
 # --- Reference implementation: inline execution ---
 

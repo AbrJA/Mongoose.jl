@@ -302,6 +302,7 @@ app = App(4;                         # N = worker pool; App() = sync inline
     max_connections    = 0,          # 0 = unlimited
     ws_max_frame_bytes = 1_048_576,
     ws_idle_timeout_ms = 0,          # 0 = disabled
+    ws_ordered         = true,       # ordered WS dispatch per connection
     tls                = nothing,    # TLSConfig(cert=…, key=…)
 )
 ```
@@ -423,24 +424,39 @@ Mongoose.length(::MyRouter) = 0
 
 Wire-level RFC checks live in `test/http/rfc.jl` and the suite: HTTP/1.1
 requires exactly one valid `Host` (`400`), absolute-form targets are accepted,
-`OPTIONS *` answers `200` + `Allow`, `405` carries `Allow`, unrecognized
-methods answer `501`, every response carries `Date`, every `401` carries
-`WWW-Authenticate`, `Connection: close` is echoed, CL+TE smuggling is dropped,
-and HEAD responses carry no body.
+`OPTIONS *` answers `200` + `Allow`, `405` carries `Allow` (HEAD included
+whenever GET exists), unrecognized methods answer `501`, every response
+carries `Date`, every `401` carries `WWW-Authenticate`, `Connection: close` is
+echoed, CL+TE smuggling is dropped, HEAD responses carry no body, and
+`Expect: 100-continue` is answered with `100 Continue` (RFC 9110 §10.1.1).
+Unsafe response header names/values or transport-framed headers
+(`Content-Length`/`Transfer-Encoding`) are rejected at `Response`
+construction and dropped at serialization as defense in depth.
 
-Carried by the Mongoose C library or by design (not fixed in Julia):
+- **HEAD**: GET routes answer HEAD automatically (body suppressed; an explicit
+  `head!` route wins), and `Allow` lists HEAD whenever GET exists. Streaming
+  GET handlers map to an empty buffered response on HEAD.
+- **WebSocket**: messages from one connection are dispatched in arrival order
+  by default (`ws_ordered=true`; one handler in flight per connection, waiting
+  frames bounded by `queue_size`). `App(N; ws_ordered=false)` opts into
+  concurrent handler execution for throughput (per-connection ordering is then
+  not guaranteed). Handshakes require `Sec-WebSocket-Version: 13` (other
+  versions get `426` + `Sec-WebSocket-Version: 13`, missing version `400`) and
+  a valid 16-byte base64 `Sec-WebSocket-Key` (`400`). Frame-level checks (RSV,
+  control frames, size, UTF-8) run in Julia; masking/fragmentation/close
+  reassembly are delegated to the Mongoose C parser. Subprotocol selection is
+  not implemented (the server omits `Sec-WebSocket-Protocol`).
+
+Carried by the Mongoose C library or by design (backlog for a Mongoose_jll
+helper update):
 
 - `Content-Length` is emitted on `204`/`304`/HEAD responses — the C
   `mg_http_reply` path always writes it (RFC 9110 §8.6 forbids it for `204`
-  and requires the `200` length for `304`/`HEAD`). Needs a Mongoose_jll
-  helper update.
+  and requires the `200` length for `304`/`HEAD`).
 - Malformed framing (duplicate/invalid `Content-Length`, unknown
-  `Transfer-Encoding`) is closed by the C parser without a `400`/`501`.
+  `Transfer-Encoding`) is closed by the C parser without a `400`/`501`
+  (fail-closed; request smuggling is prevented).
 - HTTP/1.1 only (no HTTP/2); TLS 1.3 only.
-- `HEAD` requires an explicit `head!` route (no auto-HEAD fallback); `Allow`
-  reflects exactly the registered methods.
-- WebSocket messages from one connection may run concurrently; per-connection
-  ordering is not guaranteed.
 
 ## License
 

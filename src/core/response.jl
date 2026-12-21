@@ -11,19 +11,46 @@
     to wire format only when sent. Middleware can inspect and modify headers
     before they reach the client.
 """
+@inline _validated_response_headers(h::Headers)::Headers =
+    (_validate_response_headers(h.data); h)
+
+@inline function _validated_content_type(ct::String)::String
+    _valid_response_value(ct) ||
+        throw(ArgumentError("content type contains control characters"))
+    return ct
+end
+
 struct Response
     status::Int
     headers::Headers
     body::Union{String,Vector{UInt8}}
 
     Response(status::Int, headers::Headers, body::AbstractString) =
-        new(status, headers, String(body))
+        new(status, _validated_response_headers(headers), String(body))
     Response(status::Int, headers::Headers, body::AbstractVector{UInt8}) =
-        new(status, headers, Vector{UInt8}(body))
+        new(status, _validated_response_headers(headers), Vector{UInt8}(body))
     Response(status::Int, headers::Vector{Pair{String,String}}, body::AbstractString) =
-        new(status, Headers(headers), String(body))
+        Response(status, Headers(headers), String(body))
     Response(status::Int, headers::Vector{Pair{String,String}}, body::AbstractVector{UInt8}) =
-        new(status, Headers(headers), Vector{UInt8}(body))
+        Response(status, Headers(headers), Vector{UInt8}(body))
+
+    # Internal-only: transport rebuilds of an existing response (Connection echo,
+    # X-Request-Id, HEAD strip). Serialization skips invalid fields anyway.
+    Response(::Val{:unchecked}, status::Int, headers::Headers, body::AbstractString) =
+        new(status, headers, String(body))
+    Response(::Val{:unchecked}, status::Int, headers::Headers, body::AbstractVector{UInt8}) =
+        new(status, headers, Vector{UInt8}(body))
+end
+
+@inline _unchecked_response(status::Int, headers::Headers, body)::Response =
+    Response(Val(:unchecked), status, headers, body)
+
+@inline function _unchecked_add_header(res::Response, key::String, value::String)::Response
+    n = length(res.headers.data)
+    data = Vector{Pair{String,String}}(undef, n + 1)
+    copyto!(data, 1, res.headers.data, 1, n)
+    @inbounds data[n + 1] = key => value
+    return _unchecked_response(res.status, Headers(data), res.body)
 end
 
 Base.:(==)(a::Response, b::Response) =
@@ -232,14 +259,16 @@ end
 
 function StreamResponse(producer::P, status::Int, content_type::String;
                         headers=Headers()) where {P}
-    return StreamResponse{P}(status, content_type, asheaders(headers), producer)
+    return StreamResponse{P}(status, _validated_content_type(content_type),
+                             _validated_response_headers(asheaders(headers)), producer)
 end
 
 # Convenience: StreamResponse(200, "text/event-stream") do writer ... end
 function StreamResponse(producer::P, status::Int=200;
                         content_type::String="application/octet-stream",
                         headers=Headers()) where {P}
-    return StreamResponse{P}(status, content_type, asheaders(headers), producer)
+    return StreamResponse{P}(status, _validated_content_type(content_type),
+                             _validated_response_headers(asheaders(headers)), producer)
 end
 
 function Base.show(io::IO, resp::StreamResponse)

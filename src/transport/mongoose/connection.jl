@@ -143,8 +143,9 @@ so `drain_streams!` forwards the producer's chunks.
 """
 function send_stream_start!(server::AbstractServer, conn::MgConnection, start::Kernel.StreamStart)
     io = IOBuffer(sizehint=192)
+    ct = Kernel._valid_response_value(start.content_type) ? start.content_type : "application/octet-stream"
     print(io, "HTTP/1.1 ", start.status, " ", statusreason(start.status), "\r\n",
-        "Content-Type: ", start.content_type, "\r\n")
+        "Content-Type: ", ct, "\r\n")
     formatheaders(io, start.headers.data)
     get(start.headers, "date", nothing) === nothing &&
         print(io, "Date: ", _date_header_value(), "\r\n")

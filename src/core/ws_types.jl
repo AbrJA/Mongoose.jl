@@ -61,8 +61,11 @@ end
         on_close   = client -> audit(client.uri, client.state))
     ```
 
-    Messages from one connection may run concurrently (worker pool); guard
-    `state` mutations with a lock when that matters.
+    Messages from one connection are dispatched in arrival order by default
+    (`ws_ordered=true`, one in-flight handler per connection). Set
+    `App(N; ws_ordered=false)` to run them concurrently on the worker pool;
+    guard `state` mutations (and any shared state touched from `on_close`)
+    with a lock when callbacks can overlap.
 """
 struct WSClient{P,R}
     id::Int
@@ -100,4 +103,29 @@ end
 struct Tagged{T}
     id::Int
     payload::T
+end
+
+# --- Ordered dispatch (per-connection FIFO, poll thread only) ---
+
+"""
+    WSOrderedReply — completion marker for one ordered WS message job.
+
+    Carries the handler's optional reply `Message` (or `nothing`) so the poll
+    thread sends the reply and only then releases the next queued message for
+    the same connection.
+"""
+struct WSOrderedReply
+    reply::Union{Nothing,Message}
+end
+
+"""
+    WSPending — per-connection pending queue for ordered WebSocket dispatch.
+
+    `queue` holds messages waiting behind the in-flight job; `running` is true
+    while a job is submitted. Only the poll thread mutates it.
+"""
+mutable struct WSPending
+    queue::Vector{Tagged{Intent}}
+    running::Bool
+    WSPending() = new(Tagged{Intent}[], false)
 end

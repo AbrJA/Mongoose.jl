@@ -13,6 +13,15 @@ All notable changes to Mongoose.jl are documented here. The format is based on
 ## [0.5.0] - 2026-12-21
 
 ### Added
+- **Ordered WebSocket dispatch (default)** — messages from one connection run
+  sequentially in arrival order (`ws_ordered=true`, one in-flight handler per
+  connection; queued frames bounded by `queue_size`, drops counted in
+  `ws_dropped`). `App(N; ws_ordered=false)` restores concurrent pool dispatch.
+- **Auto-HEAD** — GET routes answer HEAD through a two-pass dispatch (explicit
+  `head!` routes win), with the body suppressed on the wire (streams map to an
+  empty buffered response) and HEAD listed in `Allow` whenever GET exists.
+- **`Expect: 100-continue`** — the HDRS stage emits `100 Continue` when a body
+  is expected (RFC 9110 §10.1.1); unknown expectations are ignored.
 - **`StaticRouter` + `@routes`** — compile-time typed route table: fixed paths,
   typed params (`:id::Int`), wildcards, and route-scoped middleware, all as type
   parameters. Dispatch is fully static, with no per-request route lookup or
@@ -48,6 +57,18 @@ All notable changes to Mongoose.jl are documented here. The format is based on
   exact `getwsendpoint` result, so custom routers keep working unchanged.
 
 ### Fixed
+- **Response header-injection guard (RFC 9110 §5.5)** — `Response` and
+  `StreamResponse` construction reject header names that are not tokens, values
+  containing CR/LF/NUL/CTLs, and transport-owned `Content-Length`/
+  `Transfer-Encoding` (`ArgumentError`); serialization drops any invalid field
+  added later via `push!` so response splitting cannot reach the wire.
+- **WebSocket handshake validation (RFC 6455 §4.2.1)** — requires
+  `Sec-WebSocket-Version: 13` (wrong version → `426` with
+  `Sec-WebSocket-Version: 13`; missing → `400`) and a valid 16-byte base64
+  `Sec-WebSocket-Key` (`400` otherwise).
+- **StaticRouter fixed-path shadowing** — a fixed path with a non-matching
+  method now shadows patterns/catch-alls (405) exactly like `Router`/compiled
+  dispatch (the fixed scan missed this case under auto-HEAD probes).
 - **Dispatch parity across `Router`, `freeze!`-compiled, and `StaticRouter`**:
   a typed capture that fails to parse answers `400` only when the whole pattern
   structurally matches (`/users/abraham` against `/users/:id::Int/posts` is a
@@ -130,8 +151,10 @@ All notable changes to Mongoose.jl are documented here. The format is based on
   `Transfer-Encoding`) is closed by the Mongoose C parser without a 400/501
   response.
 - HTTP/1.1 only; TLS 1.3 only (TLS 1.2 clients need a reverse proxy or a
-  custom JLL); HEAD requires an explicit `head!` route (no auto-HEAD
-  fallback); WS messages from one connection may run concurrently.
+  custom JLL). With `ws_ordered=false`, WS messages from one connection may
+  run concurrently (ordering is guaranteed by the default `ws_ordered=true`).
+  WebSocket masking/fragmentation reassembly is delegated to the Mongoose C
+  parser; subprotocol selection is not implemented.
 
 ### AOT
 - `juliac --trim=safe` builds working executables with the `StaticRouter`

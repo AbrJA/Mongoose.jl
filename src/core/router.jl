@@ -496,8 +496,9 @@ params)` when the route serves the method, `NoMatch` when the path matches
 nothing, `MethodMismatch{allowed}` carrying the route's method bitmask, or
 `ParamMismatch` when a typed capture could not be parsed. Exact (static)
 matches win; parametric routes are scanned in registration order; the `"*"`
-catch-all is the final fallback. `HEAD` is served only by an explicit `head!`
-route — there is no auto-HEAD fallback. Unrecognized method tokens return
+catch-all is the final fallback. An explicit `head!` route wins for `HEAD`;
+otherwise the `GET` route serves `HEAD` (auto-HEAD, RFC 9110 §9.1; the
+transport suppresses the body). Unrecognized method tokens return
 `MethodNotImplemented` (dispatch answers `501 Not Implemented`, RFC 9110
 §15.6.2), regardless of the path.
 """
@@ -505,6 +506,15 @@ function matchroute(router::Router, method::Symbol, path::AbstractString)::Route
     m = _match_method(method)
     m === :unknown && return MethodNotImplemented()
     clean = stripquery(path)
+    if m === :head
+        explicit = _matchroute_explicit_head(router, clean)
+        explicit === nothing || return explicit
+        m = :get
+    end
+    return _matchroute_router(router, m, clean)
+end
+
+@inline function _matchroute_router(router::Router, m::Symbol, clean::AbstractString)::RouteResult
     found = _find_route(router, clean)
     if found === nothing
         return _any_param_mismatch(router, clean) ? ParamMismatch() : NoMatch()
@@ -513,6 +523,35 @@ function matchroute(router::Router, method::Symbol, path::AbstractString)::Route
     ep = resolve_method(mm, m)
     ep === nothing && return MethodMismatch(method_bitmask(mm))
     return Matched(ep, mm, params)
+end
+
+# Explicit-HEAD pass (two-pass auto-HEAD): fixed path shadows patterns/wildcard;
+# otherwise the first path-matching pattern carrying a `head!` endpoint wins.
+# A path-matching route without a HEAD endpoint is skipped so an explicit HEAD
+# route later in the table still wins over the GET fallback.
+function _matchroute_explicit_head(router::Router, clean::AbstractString)::Union{Nothing,Matched}
+    fixed = get(router.fixed, clean, nothing)
+    if fixed !== nothing
+        ep = fixed.handlers.head
+        ep === nothing && return nothing
+        return Matched(ep, fixed.handlers, ())
+    end
+    parts = nothing
+    for route in router.param_routes
+        ep = route.handlers.head
+        ep === nothing && continue
+        if parts === nothing
+            parts = String[String(seg) for seg in eachsplit(clean, '/'; keepempty=false)]
+        end
+        params = _matchroute(route, parts)
+        params === nothing || return Matched(ep, route.handlers, params)
+    end
+    wildcard = get(router.fixed, "*", nothing)
+    if wildcard !== nothing
+        ep = wildcard.handlers.head
+        ep === nothing || return Matched(ep, wildcard.handlers, ())
+    end
+    return nothing
 end
 
 """
@@ -529,8 +568,8 @@ end
 
 # --- RouteResult helpers ---
 
-# Method bitmask GET=1…HEAD=64; HEAD only with an explicit head! route, so
-# `Allow` reflects exactly what the route serves.
+# Method bitmask GET=1…HEAD=64; HEAD is served by an explicit `head!` route or
+# implied by a GET route (auto-HEAD), so `Allow` lists HEAD whenever GET exists.
 @inline function method_bitmask(mm::MethodMap)::UInt8
     mask = UInt8(0)
     mm.get     === nothing || (mask |= 0x01)
@@ -539,7 +578,7 @@ end
     mm.delete  === nothing || (mask |= 0x08)
     mm.patch   === nothing || (mask |= 0x10)
     mm.options === nothing || (mask |= 0x20)
-    mm.head    === nothing || (mask |= 0x40)
+    (mm.head !== nothing || mm.get !== nothing) && (mask |= 0x40)
     return mask
 end
 
@@ -556,8 +595,8 @@ end
     return join(allow, ", ")
 end
 
-# Resolve a method against a route's MethodMap. No auto-HEAD fallback: HEAD is
-# served only by an explicit `head!` endpoint.
+# Resolve a method against a route's MethodMap (HEAD fallback is handled by the
+# two-pass match in `matchroute`, which prefers an explicit `head!` endpoint).
 @inline function resolve_method(mm::MethodMap, method::Symbol)
     return getendpoint(mm, method)
 end
