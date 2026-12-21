@@ -342,6 +342,9 @@ end
 struct BadParamsTerminal end
 (t::BadParamsTerminal)(r::Request) = Response(Plain, "400 Bad Request"; status=400)
 
+struct NotImplementedTerminal end
+(t::NotImplementedTerminal)(r::Request) = Response(Plain, "501 Not Implemented"; status=501)
+
 @inline function _fallback_static(ctx::RequestContext, req::Request, mask::UInt8)
     terminal = mask == 0x00 ? NotFoundTerminal() : MethodNotAllowedTerminal(mask)
     return format_response(runpipeline(ctx.middlewares, (), req, terminal))
@@ -351,8 +354,13 @@ end
     return format_response(runpipeline(ctx.middlewares, (), req, BadParamsTerminal()))
 end
 
+@inline function _not_implemented_static(ctx::RequestContext, req::Request)
+    return format_response(runpipeline(ctx.middlewares, (), req, NotImplementedTerminal()))
+end
+
 function _dispatch_static(router::StaticRouter, ctx::RequestContext, req::Request)
     method = _match_method(req.method)
+    method === :unknown && return _not_implemented_static(ctx, req)
     clean = stripquery(req.uri)
     parts = _parts_for(Val(_has_patterns(router.routes)), clean)
     k = (route, params) -> _invoke_static(route, ctx, req, params)
@@ -383,6 +391,7 @@ end
 
 function matchroute(router::StaticRouter, method::Symbol, path::AbstractString)::RouteResult
     m = _match_method(method)
+    m === :unknown && return MethodNotImplemented()
     clean = stripquery(path)
     parts = _parts_for(Val(_has_patterns(router.routes)), clean)
     k = (route, params) -> _matched_result(route, params)

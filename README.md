@@ -16,6 +16,13 @@
     <img src="https://img.shields.io/badge/license-GPL--2-green.svg" alt="License"/>
 </p>
 
+> **Maintenance mode (0.5.0).** Mongoose.jl is feature-frozen and receives
+> bug/security fixes only. For new projects needing a general HTTP stack
+> (HTTP/2, clients, retries, proxies, MIT license) use
+> [HTTP.jl](https://github.com/JuliaWeb/HTTP.jl) 2.x. Mongoose.jl's niche is
+> **trim-safe AOT** (`juliac --trim=safe`, 0 verifier errors), tiny
+> single-binary edge/CLI servers, and typed compile-time routing (`@routes`).
+
 ---
 
 ## ✨ Why Mongoose.jl?
@@ -418,6 +425,29 @@ Mongoose.length(::MyRouter) = 0
 - **Examples**: [docs/src/examples.md](docs/src/examples.md) — REST, auth,
   streaming, WebSocket, middleware stacks, deployment patterns.
 - **Changelog**: [CHANGELOG.md](CHANGELOG.md)
+
+## RFC conformance & known limitations
+
+Wire-level RFC checks live in `test/http/rfc.jl` and the suite: HTTP/1.1
+requires exactly one valid `Host` (`400`), absolute-form targets are accepted,
+`OPTIONS *` answers `200` + `Allow`, `405` carries `Allow`, unrecognized
+methods answer `501`, every response carries `Date`, every `401` carries
+`WWW-Authenticate`, `Connection: close` is echoed, CL+TE smuggling is dropped,
+and HEAD responses carry no body.
+
+Carried by the Mongoose C library or by design (not fixed in Julia):
+
+- `Content-Length` is emitted on `204`/`304`/HEAD responses — the C
+  `mg_http_reply` path always writes it (RFC 9110 §8.6 forbids it for `204`
+  and requires the `200` length for `304`/`HEAD`). Needs a Mongoose_jll
+  helper update.
+- Malformed framing (duplicate/invalid `Content-Length`, unknown
+  `Transfer-Encoding`) is closed by the C parser without a `400`/`501`.
+- HTTP/1.1 only (no HTTP/2); TLS 1.3 only.
+- `HEAD` requires an explicit `head!` route (no auto-HEAD fallback); `Allow`
+  reflects exactly the registered methods.
+- WebSocket messages from one connection may run concurrently; per-connection
+  ordering is not guaranteed.
 
 ## License
 

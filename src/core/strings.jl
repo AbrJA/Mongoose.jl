@@ -255,3 +255,43 @@ method tokens are case-sensitive (RFC 9110 §9.1).
                      buf, pointer(token), len) == 0
     end
 end
+
+# --- HTTP-date (RFC 9110 §5.6.7 IMF-fixdate), pure Julia (trim-safe) ---
+
+const _WD_NAMES = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+const _MO_NAMES = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+@inline function _wr_digits(io::IO, n::Int, width::Int)
+    for shift in (width - 1):-1:0
+        write(io, UInt8('0') + UInt8((n ÷ 10^shift) % 10))
+    end
+    return nothing
+end
+
+# e.g. "Sun, 06 Nov 1994 08:49:37 GMT"
+function _http_date(t::Int64=floor(Int64, time()))::String
+    days = fld(t, 86400)
+    rem = Int(t - days * 86400)
+    z = days + 719468
+    era = fld(z >= 0 ? z : z - 146096, 146097)
+    doe = z - era * 146097
+    yoe = (doe - doe ÷ 1460 + doe ÷ 36524 - doe ÷ 146096) ÷ 365
+    y = Int(yoe + era * 400)
+    doy = doe - (365 * yoe + yoe ÷ 4 - yoe ÷ 100)
+    mp = (5 * doy + 2) ÷ 153
+    d = Int(doy - (153 * mp + 2) ÷ 5 + 1)
+    m = Int(mp < 10 ? mp + 3 : mp - 9)
+    y += m <= 2
+    dow = Int(mod(days + 4, 7)) + 1        # 1970-01-01 was a Thursday
+    io = IOBuffer(sizehint=32)
+    print(io, _WD_NAMES[dow], ", ")
+    _wr_digits(io, d, 2); write(io, ' ')
+    print(io, _MO_NAMES[m], ' ')
+    _wr_digits(io, y, 4); write(io, ' ')
+    _wr_digits(io, rem ÷ 3600, 2); write(io, ':')
+    _wr_digits(io, (rem % 3600) ÷ 60, 2); write(io, ':')
+    _wr_digits(io, rem % 60, 2)
+    write(io, " GMT")
+    return String(take!(io))
+end

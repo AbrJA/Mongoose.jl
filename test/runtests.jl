@@ -87,6 +87,7 @@ using Mongoose
         include("http/errors.jl")
         include("http/formats.jl")
         include("http/streaming.jl")
+        include("http/rfc.jl")
     end
 
     @testset "Static Files" begin

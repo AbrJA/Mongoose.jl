@@ -108,6 +108,55 @@ end
 
 # --- Shared preprocessing ---
 
+# Case-insensitive header-name match against a lowercase ASCII token.
+@inline function _header_name_is(buf::Ptr{UInt8}, len::Int, lname::String)::Bool
+    len == ncodeunits(lname) || return false
+    @inbounds for i in 1:len
+        Kernel.to_lower(unsafe_load(buf, i)) == codeunit(lname, i) || return false
+    end
+    return true
+end
+
+@inline function _is_http11(msg::MgHttpMessage)::Bool
+    p = msg.proto
+    return p.buf != C_NULL && Kernel.bytesequal(p.buf, Int(p.len), "HTTP/1.1")
+end
+
+# RFC 9112 §3.2: an HTTP/1.1 request needs exactly one valid Host header.
+function _valid_host(msg::MgHttpMessage)::Bool
+    count = 0
+    for h in msg.headers
+        (h.name.buf == C_NULL || h.name.len == 0) && break
+        _header_name_is(h.name.buf, Int(h.name.len), "host") || continue
+        count += 1
+        count > 1 && return false
+        v = h.val
+        (v.buf == C_NULL || v.len == 0) && return false
+        @inbounds for i in 1:Int(v.len)
+            b = unsafe_load(v.buf, i)
+            (b <= UInt8(' ') || b == UInt8(0x7f) || b == UInt8(',')) && return false
+        end
+    end
+    return count == 1
+end
+
+# RFC 9112 §3.2.2: accept absolute-form request targets (http/https), routing
+# on the origin-form path (+ query).
+function _origin_target(uri::String)::String
+    off = Kernel._starts_ci(uri, "http://") ? 8 :
+          Kernel._starts_ci(uri, "https://") ? 9 : 0
+    off == 0 && return uri
+    n = ncodeunits(uri)
+    i = off
+    @inbounds while i <= n
+        b = codeunit(uri, i)
+        b == UInt8('/') && return String(SubString(uri, i, n))
+        b == UInt8('?') && return "/" * String(SubString(uri, i, n))
+        i += 1
+    end
+    return "/"
+end
+
 function preprocess_http(server::AbstractServer, conn::MgConnection, ev_data::Ptr{Cvoid})::Union{Nothing,Request}
     msg = MgHttpMessage(ev_data)
     # A complete request arrived: it no longer counts against the timeouts.
@@ -124,6 +173,24 @@ function preprocess_http(server::AbstractServer, conn::MgConnection, ev_data::Pt
 
     method = parse_method(msg.method)
     uri = to_string(msg.uri)
+
+    # RFC 9112 §3.2: malformed Host on HTTP/1.1 → 400 (and close: framing suspect).
+    if _is_http11(msg) && !_valid_host(msg)
+        rid = resolve_request_id(server, get(parse_headers(msg), "x-request-id", nothing))
+        send_http_response!(conn, Response(Plain, "400 Bad Request"; status=400), rid)
+        mgjl_conn_close_after_send(conn)
+        return nothing
+    end
+    uri = _origin_target(uri)
+
+    # RFC 9112 §3.2.4: asterisk-form is only for a server-wide OPTIONS.
+    if method === :options && uri == "*"
+        res = Response(200, Pair{String,String}[
+            "Allow" => "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"], "")
+        rid = resolve_request_id(server, get(parse_headers(msg), "x-request-id", nothing))
+        send_http_response!(conn, res, rid)
+        return nothing
+    end
 
     # 1. WebSocket upgrade check (the handshake runs through the middleware
     # pipeline, so auth/ratelimit/logging see it exactly like an HTTP request).

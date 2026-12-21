@@ -50,8 +50,9 @@ abstract type AbstractRouter end
 """
     RouteResult — outcome of `matchroute`: `Matched`, `NoMatch`,
     `MethodMismatch{allowed}` (carries the route's method bitmask, so 405
-    `Allow` needs no secondary lookup), or `ParamMismatch` (the path matched a
-    typed pattern but a capture failed to parse → 400).
+    `Allow` needs no secondary lookup), `ParamMismatch` (the path matched a
+    typed pattern but a capture failed to parse → 400), or
+    `MethodNotImplemented` (an unrecognized method token → 501).
 """
 abstract type RouteResult end
 
@@ -92,6 +93,14 @@ served methods (HEAD is implied by GET). Serialize with
 struct MethodMismatch <: RouteResult
     allowed::UInt8
 end
+
+"""
+    MethodNotImplemented <: RouteResult
+
+The request method token is not one this server implements: dispatch answers
+`501 Not Implemented` (RFC 9110 §15.6.2) regardless of the path.
+"""
+struct MethodNotImplemented <: RouteResult end
 
 """
     SingleEndpoint — minimal "handlers" carrier for custom routers that don't

@@ -333,7 +333,7 @@ function route!(router::Router, method::AbstractString, path::AbstractString, ha
 end
 
 # Dispatch-safe normalization: `:GET` → `:get`; anything else becomes
-# `:unknown` (matches nothing, still reports Allow/405 instead of erroring).
+# `:unknown`, which dispatch answers with `501 Not Implemented`.
 @inline function _match_method(method::Symbol)::Symbol
     method in VALID_METHODS && return method
     method === :unknown && return :unknown
@@ -497,19 +497,20 @@ nothing, `MethodMismatch{allowed}` carrying the route's method bitmask, or
 `ParamMismatch` when a typed capture could not be parsed. Exact (static)
 matches win; parametric routes are scanned in registration order; the `"*"`
 catch-all is the final fallback. `HEAD` is served only by an explicit `head!`
-route — there is no auto-HEAD fallback. Unknown methods (`:unknown` from the
-transport, or any Symbol outside the supported seven) match no endpoint: a
-served path answers `405` with its `Allow` set, an unserved path answers `404`.
+route — there is no auto-HEAD fallback. Unrecognized method tokens return
+`MethodNotImplemented` (dispatch answers `501 Not Implemented`, RFC 9110
+§15.6.2), regardless of the path.
 """
 function matchroute(router::Router, method::Symbol, path::AbstractString)::RouteResult
     m = _match_method(method)
+    m === :unknown && return MethodNotImplemented()
     clean = stripquery(path)
     found = _find_route(router, clean)
     if found === nothing
         return _any_param_mismatch(router, clean) ? ParamMismatch() : NoMatch()
     end
     mm, params = found
-    ep = m === :unknown ? nothing : resolve_method(mm, m)
+    ep = resolve_method(mm, m)
     ep === nothing && return MethodMismatch(method_bitmask(mm))
     return Matched(ep, mm, params)
 end

@@ -71,7 +71,7 @@ export AbstractRequest, Request, Headers, asheaders, mergeheaders, context, pars
     LoopDetectedError, NotExtendedError, NetworkAuthenticationRequiredError,
     validate, ValidationError,
     Message, WSEndpoint, WSClient,
-    AbstractRouter, Router, MethodMap, RouteResult, Matched, NoMatch, MethodMismatch, ParamMismatch,
+    AbstractRouter, Router, MethodMap, RouteResult, Matched, NoMatch, MethodMismatch, ParamMismatch, MethodNotImplemented,
     SingleEndpoint, matchroute, hasroute,
     StaticRouter, @routes,
     gethandler, getendpoint, sethandler!, haswsroutes, getwsendpoint, matchws,

@@ -115,9 +115,10 @@ endpoints (exact paths, `on_open`/`on_close`/`allowed_origins`); upgrade and
 message dispatch resolve the concrete handlers.
 
 Semantics match the dynamic `Router`: literal routes win over patterns,
-patterns resolve in declaration order, a bare `"*"` is the final fallback, and
-a path match with the wrong method answers `405` with the `Allow` set. The
-table is closed by construction — `route!`/`ws!` on a `StaticRouter` throw.
+patterns resolve in declaration order, a bare `"*"` is the final fallback, a
+path match with the wrong method answers `405` with the `Allow` set, and an
+unrecognized method token answers `501` (RFC 9110 §15.6.2). The table is
+closed by construction — `route!`/`ws!` on a `StaticRouter` throw.
 
 ## Query Parameters
 

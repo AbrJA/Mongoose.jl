@@ -46,6 +46,7 @@ matchws
 Matched
 NoMatch
 MethodMismatch
+MethodNotImplemented
 ParamMismatch
 RouteResult
 MethodMap

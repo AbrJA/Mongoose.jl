@@ -72,7 +72,8 @@ function (mw::ApiKey)(request::Request, next::Function)
     apikey = get(request.headers, mw.header_name, nothing)
 
     if apikey === nothing || !any(k -> _constant_time_eq(apikey, k), mw.keys)
-        return Response(Plain, "401 Unauthorized: Invalid API key"; status=401)
+        return Response(Plain, "401 Unauthorized: Invalid API key"; status=401,
+                        headers=["WWW-Authenticate" => "ApiKey realm=\"restricted\""])
     end
 
     return next()

@@ -199,6 +199,8 @@ function _generic_terminal(router::AbstractRouter, request::Request)
     result = matchroute(router, request.method, request.uri)
     if result isa NoMatch
         return ((r) -> Response(Plain, "404 Not Found"; status=404)), ()
+    elseif result isa MethodNotImplemented
+        return ((r) -> Response(Plain, "501 Not Implemented"; status=501)), ()
     elseif result isa MethodMismatch
         return ((r) -> _method_not_allowed(result.allowed)), ()
     elseif result isa ParamMismatch
@@ -283,19 +285,26 @@ end
     return format_response(result)
 end
 
+# RFC 9110 §15.5.2: every 401 carries at least one challenge.
+@inline function _ensure_401_challenge(res::Response)::Response
+    res.status == 401 && get(res.headers, "www-authenticate", nothing) === nothing || return res
+    return mergeheaders(res, ["WWW-Authenticate" => "Bearer"])
+end
+@inline _ensure_401_challenge(x) = x
+
 # Shared exception/error-page guard for every dispatch strategy.
 @inline function _guarded_process(dispatch::F, ctx::RequestContext, request::Request) where {F}
     try
         result = dispatch()
         if result isa Response &&
            (haskey(ctx.registries.errors, result.status) || _has_error_handler(ctx.registries.error_handlers, result.status))
-            return errorresponse(ctx, request, result.status)
+            result = errorresponse(ctx, request, result.status)
         end
-        return result
+        return _ensure_401_challenge(result)
     catch e
         found, res = _scan_exceptions(ctx.registries.exception_handlers, e, request)
-        found && return res
-        e isa HTTPError     && return _http_error_response(ctx, request, e)
+        found && return _ensure_401_challenge(res)
+        e isa HTTPError     && return _ensure_401_challenge(_http_error_response(ctx, request, e))
         e isa ValidationError && return _http_error_response(ctx, request, 422, e.message)
         rethrow(e)
     end

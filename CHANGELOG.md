@@ -10,7 +10,7 @@ All notable changes to Mongoose.jl are documented here. The format is based on
 > gates: main suite, wire-level acceptance suite, Aqua + JET baseline, and a
 > green docs build.
 
-## [0.5.0] - 2026-10-09
+## [0.5.0] - 2026-12-21
 
 ### Added
 - **`StaticRouter` + `@routes`** — compile-time typed route table: fixed paths,
@@ -57,11 +57,17 @@ All notable changes to Mongoose.jl are documented here. The format is based on
 - Unknown route parameter types (`/u/:id::UUID`) now throw `RouteError` at
   registration instead of silently degrading to a `String` capture — in both
   `route!` and `@routes`.
-- Unknown HTTP methods (`BREW`, `PROPFIND`, …) no longer fail with a `500` on
-  the generic/static dispatch paths: all three dispatchers now answer `405`
-  with the path's `Allow` set when the path is served and `404` otherwise,
-  matching the compiled path. Mixed-case method `Symbol`s (`:GET`) normalize
-  consistently everywhere.
+- Unrecognized HTTP method tokens (`BREW`, `PROPFIND`, …) answer `501 Not
+  Implemented` (RFC 9110 §15.6.2) on all three dispatchers (a new
+  `MethodNotImplemented` `RouteResult`), independent of the path. Mixed-case
+  method `Symbol`s (`:GET`) still normalize (`:get`).
+- **RFC 9110/9112 wire conformance**: HTTP/1.1 requests without exactly one
+  valid `Host` header answer `400` (and close); absolute-form request targets
+  (`GET http://host/path`) are accepted and routed on their origin-form;
+  `OPTIONS *` answers `200` with a server-wide `Allow` set; every response
+  carries a `Date` header (cached IMF-fixdate); every `401` carries a
+  `WWW-Authenticate` challenge (`ApiKey` for the API-key middleware, `Bearer`
+  default), including thrown `UnauthorizedError`s and custom 401 responses.
 
 ### Performance
 - Allocation-free ASCII case-insensitive matching: `Headers.get`/`haskey`,
@@ -111,6 +117,17 @@ All notable changes to Mongoose.jl are documented here. The format is based on
   duplicated the `route!` protocol across `Router`, `App`, and `RouteGroup`.
   Register with `route!(app, :delete, path, handler)`; `@routes` blocks keep
   the short `get(...)`/`post(...)` names for compile-time static tables.
+
+### Known limitations
+- Content-Length is always emitted by the Mongoose C `mg_http_reply` path,
+  including `204`/`304` and HEAD responses (0 instead of the GET length);
+  RFC 9110 §8.6 strictness needs a Mongoose_jll helper update.
+- Malformed framing (duplicate/invalid `Content-Length`, unknown
+  `Transfer-Encoding`) is closed by the Mongoose C parser without a 400/501
+  response.
+- HTTP/1.1 only; TLS 1.3 only (TLS 1.2 clients need a reverse proxy or a
+  custom JLL); HEAD requires an explicit `head!` route (no auto-HEAD
+  fallback); WS messages from one connection may run concurrently.
 
 ### AOT
 - `juliac --trim=safe` builds working executables with the `StaticRouter`

@@ -18,8 +18,9 @@
     Semantics are identical to the generic path: exact (fixed) matches win,
     parametric routes resolve in registration order, the `"*"` catch-all is
     the final fallback, missing methods produce 405, and an unparseable typed
-    capture produces 400. HEAD is served only by an explicit `head!` route
-    (no auto-HEAD fallback).
+    capture produces 400; unrecognized method tokens produce `501 Not
+    Implemented`. HEAD is served only by an explicit `head!` route (no
+    auto-HEAD fallback).
 """
 
 # --- Prebuilt 0-arity terminal: calls a handler with a baked concrete type ---
@@ -27,6 +28,7 @@
 # Pre-built short-circuit terminals (mirror the generic path's producers).
 const TERM_404 = (req) -> Response(Plain, "404 Not Found"; status=404)
 const TERM_400 = (req) -> Response(Plain, "400 Bad Request"; status=400)
+const TERM_501 = (req) -> Response(Plain, "501 Not Implemented"; status=501)
 
 """
     Terminal{H} — pre-built terminal for a fixed route / catch-all.
@@ -424,6 +426,7 @@ registration order, then the `"*"` catch-all; no match yields the pre-built
 """
 @inline function _compiled_terminal(d::CompiledDispatch, method::Symbol,
                                     clean::AbstractString)
+    method === :unknown && return TERM_501
     p = get(d.fixed, clean, nothing)
     p !== nothing && return _action(p, method)
     t = _scan(d.chain, method, clean)

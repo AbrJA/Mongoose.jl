@@ -23,10 +23,25 @@ function send_http_response!(conn::MgConnection, res::Response, rid::String)
     mgjl_http_reply_bin(conn, res.status, _header_block(res, rid), res.body)
 end
 
+# Cached Date header value (poll-thread only: all sends happen on the loop).
+const _DATE_CACHE = Ref((Int64(-1), ""))
+
+@inline function _date_header_value()::String
+    t = floor(Int64, time())
+    c = _DATE_CACHE[]
+    c[1] == t && return c[2]
+    s = Kernel._http_date(t)
+    _DATE_CACHE[] = (t, s)
+    return s
+end
+
 # One buffer per response header block (no intermediate String concatenation).
 function _header_block(res::Response, rid::Union{Nothing,String})::String
-    io = IOBuffer(sizehint=128)
+    io = IOBuffer(sizehint=160)
     formatheaders(io, res.headers.data)
+    # RFC 9110 §6.6.1: an origin server with a clock MUST send Date.
+    get(res.headers, "date", nothing) === nothing &&
+        print(io, "Date: ", _date_header_value(), "\r\n")
     rid !== nothing && print(io, "X-Request-Id: ", rid, "\r\n")
     return String(take!(io))
 end
@@ -131,6 +146,8 @@ function send_stream_start!(server::AbstractServer, conn::MgConnection, start::K
     print(io, "HTTP/1.1 ", start.status, " ", statusreason(start.status), "\r\n",
         "Content-Type: ", start.content_type, "\r\n")
     formatheaders(io, start.headers.data)
+    get(start.headers, "date", nothing) === nothing &&
+        print(io, "Date: ", _date_header_value(), "\r\n")
     write(io, "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
     mg_send(conn, take!(io))
     server.runtime.streams[Int(conn)] = ActiveStream(start.chan, conn, false)
