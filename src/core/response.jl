@@ -45,14 +45,6 @@ end
 @inline _unchecked_response(status::Int, headers::Headers, body)::Response =
     Response(Val(:unchecked), status, headers, body)
 
-@inline function _unchecked_add_header(res::Response, key::String, value::String)::Response
-    n = length(res.headers.data)
-    data = Vector{Pair{String,String}}(undef, n + 1)
-    copyto!(data, 1, res.headers.data, 1, n)
-    @inbounds data[n + 1] = key => value
-    return _unchecked_response(res.status, Headers(data), res.body)
-end
-
 Base.:(==)(a::Response, b::Response) =
     a.status == b.status && a.headers == b.headers && a.body == b.body
 
@@ -150,7 +142,8 @@ function Response(status::Int, body::Union{String,Vector{UInt8}};
     # Keep bare responses consistent with `text()`/`Response(Plain, …)`:
     # a non-empty body gets a default Content-Type unless one is provided.
     if !isempty(body) && !haskey(h, "content-type")
-        h = mergeheaders(h, [contenttypepair(Plain)])
+        cp = contenttypepair(Plain)
+        h = isempty(h.data) ? Headers(Pair{String,String}[cp]) : mergeheaders(h, cp)
     end
     return Response(status, h, body)
 end
@@ -171,7 +164,10 @@ Response(Html, "<h1>Hello</h1>"; status=200)
 function Response(::Type{T}, body; status::Int=200,
                   headers=Headers()) where {T<:AbstractFormat}
     rendered = body isa String ? body : encode(T, body)
-    merged = mergeheaders(asheaders(headers), [contenttypepair(T)]; prepend=true)
+    h = asheaders(headers)
+    cp = contenttypepair(T)
+    merged = isempty(h.data) ? Headers(Pair{String,String}[cp]) :
+             mergeheaders(h, cp; prepend=true)
     return Response(status, merged, rendered)
 end
 

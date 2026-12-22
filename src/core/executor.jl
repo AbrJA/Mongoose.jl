@@ -41,8 +41,23 @@ struct StreamStart
     headers::Headers
 end
 
+"""
+    HTTPReply — buffered HTTP response plus transport metadata.
+
+    Carries the request id (sanitized client string or internal sequence
+    number, formatted directly into the header block) and whether the
+    connection must close after sending (explicit response `Connection: close`
+    or the echoed request close). Avoids copying the response header vector in
+    async jobs just to append transport-owned headers.
+"""
+struct HTTPReply
+    response::Response
+    rid::Union{String,UInt64}
+    close::Bool
+end
+
 """Payloads that can travel through an executor's reply queue."""
-const ReplyPayload = Union{Message,WSOrderedReply,Response,StreamStart}
+const ReplyPayload = Union{Message,WSOrderedReply,Response,StreamStart,HTTPReply}
 
 # --- Reference implementation: inline execution ---
 

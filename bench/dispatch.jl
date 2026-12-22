@@ -42,6 +42,7 @@ rows = [
     ("process generic param", () -> process(ctx_gparam, reqp)),
     ("process frozen + cors+etag", () -> process(ctx_mw, req)),
     ("process frozen + scoped mw", () -> process(ctx_scoped, req)),
+    ("text response", () -> text("ok")),
     ("mergeheaders", () -> Mongoose.Kernel.mergeheaders(Response(200, "x"), ["A" => "1"])),
     ("asheaders(tuple)", () -> Mongoose.Kernel.asheaders(("a" => "1", "b" => "2"))),
     ("parse_method", () -> Mongoose.parse_method(Mongoose.MgStr(pointer("GET"), 3))),
@@ -53,12 +54,13 @@ rows = [
 # Ceilings sit ~30% above the measured baseline: they catch regressions, not
 # machine noise. Tighten them whenever a phase lands an improvement.
 const LIMITS = Dict(
-    "process frozen fixed" => 250.0,
-    "process generic fixed" => 420.0,
-    "process frozen param" => 700.0,
-    "process generic param" => 920.0,
-    "process frozen + cors+etag" => 1000.0,
-    "process frozen + scoped mw" => 260.0,
+    "process frozen fixed" => 190.0,
+    "process generic fixed" => 210.0,
+    "process frozen param" => 620.0,
+    "process generic param" => 780.0,
+    "process frozen + cors+etag" => 940.0,
+    "process frozen + scoped mw" => 190.0,
+    "text response" => 150.0,
     "parse_method" => 50.0,
     "parsequery(2 params)" => 1450.0,  # B2 target: ~0 when unused
 )

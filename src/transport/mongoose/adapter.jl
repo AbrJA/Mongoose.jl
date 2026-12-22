@@ -17,9 +17,9 @@ function adapt_request(msg::MgHttpMessage;
     uri = to_string(msg.uri)
     headers = parse_headers(msg)
     body = body_of(msg)
-    path = stripquery(uri)
+    path = Kernel._path_of(uri)
     # Query is parsed lazily from the raw string on first access.
-    return Request(method, uri, String(path), nothing, to_string(msg.query),
+    return Request(method, uri, path, nothing, to_string(msg.query),
                    headers, body, nothing, nothing, remote_addr)
 end
 
@@ -32,7 +32,7 @@ function adapt_request(msg::MgHttpMessage, method::Symbol, uri::String;
                        remote_addr::Union{Nothing,String}=nothing)::Request
     headers = parse_headers(msg)
     body = body_of(msg)
-    path = String(stripquery(uri))
+    path = Kernel._path_of(uri)
     return Request(method, uri, path, nothing, to_string(msg.query),
                    headers, body, nothing, nothing, remote_addr)
 end
@@ -104,15 +104,20 @@ end
 Extract and normalize headers from C struct. Names are lowercased in a single pass.
 """
 function parse_headers(msg::MgHttpMessage)::Headers
-    pairs = Pair{String,String}[]
-    sizehint!(pairs, 12)
+    # Count first so the vector is allocated exactly (requests typically carry
+    # 2–6 headers; the old sizehint(12) over-allocated every request).
+    n = 0
     for h in msg.headers
-        h.name.buf == C_NULL && break
-        h.name.len == 0 && break
+        (h.name.buf == C_NULL || h.name.len == 0) && break
+        (h.val.buf != C_NULL && h.val.len > 0) && (n += 1)
+    end
+    pairs = Vector{Pair{String,String}}(undef, n)
+    i = 0
+    for h in msg.headers
+        (h.name.buf == C_NULL || h.name.len == 0) && break
         if h.val.buf != C_NULL && h.val.len > 0
-            name = lowercase_string(h.name)
-            value = to_string(h.val)
-            push!(pairs, name => value)
+            i += 1
+            @inbounds pairs[i] = lowercase_string(h.name) => to_string(h.val)
         end
     end
     return Headers(pairs)

@@ -11,16 +11,21 @@ derives `Content-Length` itself, so string and byte bodies are framed
 identically and the connection keeps its response state (keep-alive safe).
 """
 function send_http_response!(conn::MgConnection, res::Response)
-    mgjl_http_reply_bin(conn, res.status, _header_block(res, nothing), res.body)
+    mgjl_http_reply_bin(conn, res.status, _header_block(res, nothing, false), res.body)
 end
 
 """
-    send_http_response!(conn, response, request_id)
+    send_http_response!(conn, response, request_id, echo_close=false)
 
-Send response with X-Request-Id header injected.
+Send response with `X-Request-Id` injected while formatting the header block.
+`request_id` is either a sanitized client string or the internal sequence
+number (`UInt64`, written digit-by-digit without a String allocation).
+`echo_close` emits `Connection: close` in the header block (no header-vector
+copy for the common request-close echo).
 """
-function send_http_response!(conn::MgConnection, res::Response, rid::String)
-    mgjl_http_reply_bin(conn, res.status, _header_block(res, rid), res.body)
+function send_http_response!(conn::MgConnection, res::Response,
+                             rid::Union{String,UInt64}, echo_close::Bool=false)
+    mgjl_http_reply_bin(conn, res.status, _header_block(res, rid, echo_close), res.body)
 end
 
 # Cached Date header value (poll-thread only: all sends happen on the loop).
@@ -35,14 +40,48 @@ const _DATE_CACHE = Ref((Int64(-1), ""))
     return s
 end
 
+# Minimal-allocation decimal writer: avoids `print(io, ::UInt64)` building an
+# intermediate digit String (verified 64 B saved per numeric request id).
+@inline function _write_uint64(io::IO, x::UInt64)::Nothing
+    if x == UInt64(0)
+        write(io, UInt8(0x30))
+        return nothing
+    end
+    p = UInt64(1)
+    @inbounds while p <= x ÷ UInt64(10)
+        p *= UInt64(10)
+    end
+    while p > UInt64(0)
+        d = x ÷ p
+        x -= d * p
+        write(io, UInt8(0x30) + UInt8(d))
+        p ÷= UInt64(10)
+    end
+    return nothing
+end
+
+@inline function _write_request_id(io::IO, rid::String)::Nothing
+    print(io, "X-Request-Id: ", rid, "\r\n")
+    return nothing
+end
+
+@inline function _write_request_id(io::IO, rid::UInt64)::Nothing
+    print(io, "X-Request-Id: ")
+    _write_uint64(io, rid)
+    print(io, "\r\n")
+    return nothing
+end
+
 # One buffer per response header block (no intermediate String concatenation).
-function _header_block(res::Response, rid::Union{Nothing,String})::String
+function _header_block(res::Response, rid::Union{Nothing,String,UInt64}=nothing,
+                       echo_close::Bool=false)::String
     io = IOBuffer(sizehint=160)
     formatheaders(io, res.headers.data)
+    echo_close && print(io, "Connection: close\r\n")
     # RFC 9110 §6.6.1: an origin server with a clock MUST send Date.
     get(res.headers, "date", nothing) === nothing &&
         print(io, "Date: ", _date_header_value(), "\r\n")
-    rid !== nothing && print(io, "X-Request-Id: ", rid, "\r\n")
+    rid === nothing || _write_request_id(io, rid)
     return String(take!(io))
 end
 

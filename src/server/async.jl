@@ -218,6 +218,11 @@ function _dispatch_replies!(exec::AsyncExecutor, app::App)::Bool
             send_http_response!(conn, reply.payload)
             _response_wants_close(reply.payload) && mgjl_conn_close_after_send(conn)
             delete!(app.runtime.connections, reply.id)
+        elseif reply.payload isa Kernel.HTTPReply
+            hp = reply.payload
+            send_http_response!(conn, hp.response, hp.rid, hp.close)
+            hp.close && mgjl_conn_close_after_send(conn)
+            delete!(app.runtime.connections, reply.id)
         elseif reply.payload isa Kernel.StreamStart
             try send_stream_start!(app, conn, reply.payload) catch e; @log_error "Stream error" e catch_backtrace() end
             delete!(app.runtime.connections, reply.id)

@@ -118,6 +118,27 @@ end
     @test Base.gc_alloc_count(Base.GC_Diff(g1, g0)) <= 5
 end
 
+@testset "Path helper and header block (transport allocation cuts)" begin
+    p0 = Mongoose.Kernel._path_of
+    @test p0("/api/items") === "/api/items"
+    @test p0("/a/b?x=1") == "/a/b"
+    @test p0("/?x") == "/"
+    @test p0("?x=1") == ""
+    @test p0("") == ""
+    u = "/api/items"
+    @test @allocated(Mongoose.Kernel._path_of(u)) == 0
+
+    r = Response(200, Pair{String,String}[], "x")
+    @test occursin("X-Request-Id: 123\r\n", Mongoose._header_block(r, UInt64(123)))
+    @test occursin("X-Request-Id: abc\r\n", Mongoose._header_block(r, "abc"))
+    @test occursin("X-Request-Id: 0\r\n", Mongoose._header_block(r, UInt64(0)))
+    @test occursin("X-Request-Id: 18446744073709551615\r\n",
+                   Mongoose._header_block(r, typemax(UInt64)))
+    close_block = Mongoose._header_block(r, UInt64(7), true)
+    @test occursin("Connection: close\r\n", close_block)
+    @test occursin("X-Request-Id: 7\r\n", close_block)
+end
+
 @testset "Hot helper inference" begin
     @test @inferred(Mongoose.Kernel.asheaders(("a" => "1",))) isa Headers
     @test @inferred(Mongoose.Kernel.mergeheaders(Response(200, "x"), ["A" => "1"])) isa Response

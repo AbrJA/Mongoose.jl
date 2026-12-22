@@ -95,6 +95,16 @@ All notable changes to Mongoose.jl are documented here. The format is based on
   default), including thrown `UnauthorizedError`s and custom 401 responses.
 
 ### Performance
+- **Per-request allocation cuts** — `Response(Format, …)` / `Response(status,
+  body)` skip the temporary pair vector and extra merge when there are no
+  custom headers; `_path_of` aliases query-less URI strings instead of copying
+  the path; numeric `X-Request-Id`s are written digit-by-digit into the header
+  buffer and async replies carry `rid`/close metadata (`HTTPReply`) instead of
+  copying header vectors (also no header copy for `Connection: close` echo);
+  `parse_headers` allocates the exact header vector instead of
+  `sizehint!(12)`. Bench: frozen fixed 192→144 B, generic fixed 208→160 B,
+  frozen param 528→480 B, generic param 640→592 B, cors+etag 768→720 B,
+  scoped 192→144 B, `Request` construct 224→192 B.
 - **WebSocket hot path** — the endpoint and typed params resolved at handshake
   are cached on the connection (`StaticRouter` stores the route index and
   recovers concrete types through generated dispatch; dynamic routers cache

@@ -13,16 +13,17 @@ guarantees — re-run the script on your hardware.
 
 | Path | Allocations | Latency |
 |---|---|---|
-| `process` frozen fixed route | 192 B | ~180 ns |
-| `process` frozen typed-param route | 528 B | ~500 ns |
-| `process` frozen + route-scoped middleware | 192 B | ~210 ns |
-| `process` frozen + `cors()` + `etag()` | 1024 B | ~2.6 µs |
-| `process` generic fixed route | 224 B | ~2 µs |
-| `process` generic typed-param route | 656 B | ~2.2 µs |
+| `process` frozen fixed route | 144 B | ~250 ns |
+| `process` frozen typed-param route | 480 B | ~490 ns |
+| `process` frozen + route-scoped middleware | 144 B | ~240 ns |
+| `process` frozen + `cors()` + `etag()` | 720 B | ~1.5 µs |
+| `process` generic fixed route | 160 B | ~1 µs |
+| `process` generic typed-param route | 592 B | ~1.9 µs |
 | `parse_method` | 0 B | ~1 ns |
 
 A handler that returns `text("ok")`/`json(...)` costs one `Response` plus the
-header block; header-adding middleware costs one `mergeheaders` (368 B) each.
+header block; header-adding middleware costs one `mergeheaders` each
+(`mergeheaders` bench row: 288 B).
 Streams and binary bodies are hand-framed and always close the connection.
 
 ## The production recipe

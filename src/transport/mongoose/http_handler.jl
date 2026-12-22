@@ -99,13 +99,25 @@ end
 
 # --- Request ID resolution ---
 
-@inline function resolve_request_id(server::AbstractServer,
-                                    client_id::Union{Nothing,String})::String
+# Transport hot path: client-supplied sanitized String or the internal sequence
+# number (UInt64). The header block writes digits directly, avoiding a String
+# allocation per request.
+@inline function _resolve_rid(server::AbstractServer,
+                              client_id::Union{Nothing,String})::Union{String,UInt64}
     if client_id !== nothing
         safe = Kernel.sanitize_header_value(client_id)
         !isempty(safe) && return safe
     end
-    return string(Threads.atomic_add!(server.runtime.id_seq, UInt64(1)) + UInt64(1))
+    return Threads.atomic_add!(server.runtime.id_seq, UInt64(1)) + UInt64(1)
+end
+
+@inline _resolve_rid(req::Request, server::AbstractServer) =
+    _resolve_rid(server, get(req.headers, "x-request-id", nothing))
+
+@inline function resolve_request_id(server::AbstractServer,
+                                    client_id::Union{Nothing,String})::String
+    rid = _resolve_rid(server, client_id)
+    return rid isa String ? rid : string(rid)
 end
 
 @inline resolve_request_id(req::Request, server::AbstractServer)::String =
@@ -119,8 +131,15 @@ end
 @inline conn_close_requested(req::Request)::Bool =
     Kernel._has_token(get(req.headers, "connection", ""), "close")
 
+# True when the response needs `Connection: close` echoed from the request
+# (and carries no Connection header of its own). The hot paths write this
+# header directly in `_header_block` instead of rebuilding the headers vector.
+@inline function _close_echo_flag(res::Response, req::Request)::Bool
+    return conn_close_requested(req) && get(res.headers, "connection", nothing) === nothing
+end
+
 @inline function _echo_conn_close!(res, req::Request)
-    if conn_close_requested(req) && res isa Response
+    if res isa Response && _close_echo_flag(res, req)
         return _add_header_once(res, "Connection", "close")
     end
     return res
@@ -247,13 +266,14 @@ function on_http_message(server::AbstractServer, conn::MgConnection, ev_data::Pt
             @log_error "Handler error uri=$(req.uri)" e catch_backtrace()
             errorresponse(server, req, 500)
         end
-        res = _echo_conn_close!(res, req)
-        rid = resolve_request_id(req, server)
+        rid = _resolve_rid(req, server)
         if res isa StreamResponse
             send_stream_response!(server, conn, res)
         else
-            send_http_response!(conn, res::Response, rid)
-            _response_wants_close(res) && mgjl_conn_close_after_send(conn)
+            resp = res::Response
+            echoed = _close_echo_flag(resp, req)
+            send_http_response!(conn, resp, rid, echoed)
+            (_response_wants_close(resp) || echoed) && mgjl_conn_close_after_send(conn)
         end
     else
         # Async: enqueue to workers; _http_job echoes close and drain marks draining.
@@ -297,7 +317,7 @@ end
 Build the reply for a buffered/streamed HTTP request, adding `X-Request-Id`.
 """
 function _http_job(server::AbstractServer, id::Int, req::Request)
-    rid = resolve_request_id(req, server)
+    rid = _resolve_rid(req, server)
     try
         res = try
             invoke_http(server, req)
@@ -310,14 +330,16 @@ function _http_job(server::AbstractServer, id::Int, req::Request)
             # concrete in this frame, so no abstract Function is shipped.
             return Kernel.Tagged{Kernel.ReplyPayload}(id, _prepare_stream(res))
         end
-        resp = Kernel._unchecked_add_header(res, "X-Request-Id", rid)
-        return Kernel.Tagged{Kernel.ReplyPayload}(id, _echo_conn_close!(resp, req))
+        resp = res::Response
+        close = _response_wants_close(resp) || _close_echo_flag(resp, req)
+        return Kernel.Tagged{Kernel.ReplyPayload}(id, Kernel.HTTPReply(resp, rid, close))
     catch e
         # Anything outside the handler's own try (post-processing) still gets a
         # reply, so the connection entry is cleaned up and the client answered.
         @log_error "Request job error uri=$(req.uri)" e catch_backtrace()
         resp = errorresponse(server, req, 500)
-        return Kernel.Tagged{Kernel.ReplyPayload}(id, _echo_conn_close!(resp, req))
+        close = _response_wants_close(resp) || _close_echo_flag(resp, req)
+        return Kernel.Tagged{Kernel.ReplyPayload}(id, Kernel.HTTPReply(resp, rid, close))
     end
 end
 

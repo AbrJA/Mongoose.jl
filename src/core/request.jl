@@ -163,7 +163,7 @@ function Request(method::Symbol, uri::String,
                  query::Union{Nothing,Dict{String,String}}, headers,
                  body::String, context::Union{Nothing,Dict{Symbol,Any}}=nothing,
                  remote_addr::Union{Nothing,String}=nothing)
-    path = String(stripquery(uri))
+    path = _path_of(uri)
     return Request(method, uri, path, query, asheaders(headers), body, context, remote_addr)
 end
 
@@ -196,7 +196,7 @@ function Request(; method::Symbol, uri::String,
                  context::Union{Nothing,Dict{Symbol,Any}}=nothing,
                  services::S=nothing,
                  remote_addr::Union{Nothing,String}=nothing) where {S<:Union{Nothing,NamedTuple}}
-    path = String(stripquery(uri))
+    path = _path_of(uri)
     return Request(method, uri, path, query, "", asheaders(headers), body, context, services, remote_addr)
 end
 

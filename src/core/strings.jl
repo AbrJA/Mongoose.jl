@@ -89,6 +89,24 @@ Return the URI path without the query string. Zero-allocation (returns a view).
     return SubString(uri, 1, len)
 end
 
+"""
+    _path_of(uri) → String
+
+Owned path without the query string. When `uri` has no `?`, the immutable
+`String` is returned as-is (zero allocation, no copy); query-bearing strings
+copy only the path prefix.
+"""
+@inline function _path_of(uri::String)::String
+    len = ncodeunits(uri)
+    @inbounds for i in 1:len
+        if codeunit(uri, i) == UInt8('?')
+            return i == 1 ? "" : String(SubString(uri, 1, i - 1))
+        end
+    end
+    return uri
+end
+@inline _path_of(uri::AbstractString)::String = String(stripquery(uri))
+
 # --- Header validation (RFC 9110 §5.1/§5.5/§5.6.2) ---
 
 # tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
