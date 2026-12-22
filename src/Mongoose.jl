@@ -37,7 +37,7 @@ export App, AbstractServer, ServerConfig, Router, AbstractRouter, Request, Respo
     RequestContext, process,
     SSEWriter, emit, sse,
     json, parsejson, html, text, redirect,
-    query, parsequery, body, parsemultipart, MultipartFile,
+    query, parsequery, body, parsemultipart, parsemultipart_parts, MultipartFile,
     validate, ValidationError
 
 # --- Core layer (transport-agnostic, no FFI) ---

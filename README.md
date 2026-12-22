@@ -183,6 +183,7 @@ body(req)                  # raw body
 parsejson(req)             # JSON → Dict/Array/...
 parseform(req)             # urlencoded body → Dict
 parsemultipart(req)        # multipart body → Dict/MultipartFile
+parsemultipart_parts(req)  # ordered parts Vector{Pair}, duplicates preserved
 parsecookies(req)          # Cookie header → Dict
 parsequery(req)            # whole query Dict (query(req, k) for typed lookups)
 validate(req, CreateUser)  # parse + coerce + validate into a struct

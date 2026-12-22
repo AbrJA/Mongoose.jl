@@ -85,6 +85,28 @@
 end
 
 
+@testset "Multipart chunked request (strict parser)" begin
+    s = App()
+    route!(s, :post, "/mp") do req
+        parts = parsemultipart_parts(req)
+        files = [v for (k, v) in parts if k == "file" && v isa MultipartFile]
+        json((parts = length(parts), files = length(files), data = String(files[1].data)))
+    end
+    with_server(s) do port
+        b = "ChunkBoundary"
+        raw = "--$b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f.bin\"\r\n\r\n" *
+              "payload-bytes\r\n--$b--\r\n"
+        resp = HTTP.request("POST", "http://127.0.0.1:$port/mp";
+            headers=["Content-Type" => "multipart/form-data; boundary=$b"],
+            body=IOBuffer(raw), status_exception=false, retry=false)
+        @test resp.status == 200
+        j = JSON.parse(String(resp.body))
+        @test j["parts"] == 1
+        @test j["files"] == 1
+        @test j["data"] == "payload-bytes"
+    end
+end
+
 @testset "Async Connection: close is echoed and drained" begin
     # _http_job echoes close; the drain loop marks draining (RFC 7230 §6.3).
     s = App(2)

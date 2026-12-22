@@ -13,6 +13,15 @@ All notable changes to Mongoose.jl are documented here. The format is based on
 ## [0.5.0] - 2026-12-21
 
 ### Added
+- **Strict multipart parser + `parsemultipart_parts(req)`** — byte-exact,
+  RFC 2046/7578-compliant `multipart/form-data` parsing: validates boundary
+  syntax (including quoted and invalid-character rejection), delimiter framing
+  and closing boundary, binary file data (no whitespace/CRLF stripping),
+  `Content-Disposition: form-data` with `name`, and ignores unselected
+  `filename=""` inputs. The new ordered API preserves duplicate field names
+  and part order; `parsemultipart(req)` remains a `Dict` wrapper. Missing or
+  unsupported media types throw `415` before parsing; missing/invalid boundary
+  and malformed bodies throw `400`.
 - **Ordered WebSocket dispatch (default)** — messages from one connection run
   sequentially in arrival order (`ws_ordered=true`, one in-flight handler per
   connection; queued frames bounded by `queue_size`, drops counted in

@@ -196,6 +196,18 @@ route!(router, :post, "/upload", req -> begin
     file = parts["avatar"]::MultipartFile
     json(Dict("files" => [file.filename], "size" => length(file.data)); status=201)
 end)
+```
+
+Use `parsemultipart_parts(req)` (ordered `Vector{Pair{String,Union{String,MultipartFile}}}`)
+when you need duplicate field names or validation of multiple file parts:
+
+```julia
+route!(router, :post, "/upload-one", req -> begin
+    files = [v for (k, v) in parsemultipart_parts(req)
+             if k == "file" && v isa MultipartFile]
+    length(files) == 1 || throw(BadRequestError("exactly one file required"))
+    json((size = length(files[1].data),))
+end)
 
 app = App(4; router=router, max_body_bytes=10_000_000)  # 10MB limit
 start!(app; port=8080)
