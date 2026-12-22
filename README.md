@@ -424,12 +424,18 @@ Mongoose.length(::MyRouter) = 0
 ## RFC conformance & known limitations
 
 Wire-level RFC checks live in `test/http/rfc.jl` and the suite: HTTP/1.1
-requires exactly one valid `Host` (`400`), absolute-form targets are accepted,
-`OPTIONS *` answers `200` + `Allow`, `405` carries `Allow` (HEAD included
-whenever GET exists), unrecognized methods answer `501`, every response
-carries `Date`, every `401` carries `WWW-Authenticate`, `Connection: close` is
-echoed, CL+TE smuggling is dropped, HEAD responses carry no body, and
-`Expect: 100-continue` is answered with `100 Continue` (RFC 9110 §10.1.1).
+requires exactly one valid `Host` (`400`) with strict authority syntax,
+absolute-form targets validate their authority and use it as `Host`
+(`400` on malformed), `OPTIONS *` answers `200` + `Allow`, `405` carries
+`Allow` (HEAD included whenever GET exists), unrecognized methods answer
+`501`, unsupported HTTP versions answer `505`, every response carries `Date`,
+every `401` carries `WWW-Authenticate`, `Connection: close` is echoed,
+CL+TE smuggling is dropped, HEAD/204/304 responses carry no body (204/304
+bodies are stripped in Julia), repeated request field lines combine per RFC
+9110 §5.3 (`Cookie` with `; `, `Set-Cookie` separate), `compress()` honors
+`Accept-Encoding` qvalues/wildcards and merges `Vary`, ETag `304`s keep the
+required caching headers, and `Expect: 100-continue` is answered with
+`100 Continue` (RFC 9110 §10.1.1).
 Unsafe response header names/values or transport-framed headers
 (`Content-Length`/`Transfer-Encoding`) are rejected at `Response`
 construction and dropped at serialization as defense in depth.
@@ -456,7 +462,9 @@ helper update):
   and requires the `200` length for `304`/`HEAD`).
 - Malformed framing (duplicate/invalid `Content-Length`, unknown
   `Transfer-Encoding`) is closed by the C parser without a `400`/`501`
-  (fail-closed; request smuggling is prevented).
+  (fail-closed; request smuggling is prevented). The C parser also closes
+  connections carrying duplicate `Connection` header lines without a response
+  (Julia-side repeated-header combining applies to requests that reach it).
 - HTTP/1.1 only (no HTTP/2); TLS 1.3 only.
 
 ## License

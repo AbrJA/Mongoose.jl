@@ -82,6 +82,51 @@ end
 
 formatheaders(h::Headers)::String = formatheaders(h.data)
 
+# RFC 9110 §5.3: combine repeated field lines with ", " (Cookie uses "; "),
+# except Set-Cookie which must stay separate. Fast path: no duplicates → the
+# original Headers (no allocation).
+function _combine_request_headers(h::Headers)::Headers
+    data = h.data
+    n = length(data)
+    n <= 1 && return h
+    has_dup = false
+    @inbounds for i in 1:n
+        name = data[i].first
+        _key_eq(name, "set-cookie") && continue
+        for j in 1:(i - 1)
+            if _key_eq(data[j].first, name)
+                has_dup = true
+                break
+            end
+        end
+        has_dup && break
+    end
+    has_dup || return h
+    out = Pair{String,String}[]
+    sizehint!(out, n)
+    for p in data
+        name = p.first
+        if _key_eq(name, "set-cookie")
+            push!(out, p)
+            continue
+        end
+        joined = false
+        for k in eachindex(out)
+            if _key_eq(out[k].first, name)
+                sep = _key_eq(name, "cookie") ? "; " : ", "
+                old = out[k].second
+                newval = isempty(old) ? p.second :
+                         isempty(p.second) ? old : old * sep * p.second
+                out[k] = out[k].first => newval
+                joined = true
+                break
+            end
+        end
+        joined || push!(out, p)
+    end
+    return Headers(out)
+end
+
 function Base.get(h::Headers, key::AbstractString, default)
     @inbounds for i in eachindex(h.data)
         _key_eq(h.data[i].first, key) && return h.data[i].second

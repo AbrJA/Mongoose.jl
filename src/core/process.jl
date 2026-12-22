@@ -257,6 +257,21 @@ Apply HEAD body suppression directly (used by the transport after `process`;
 _apply_head_semantics(result) = _head_response(result)
 
 """
+    _apply_bodyless_semantics(result)
+
+RFC 9110 §15.4.5/§15.5.5: `204 No Content` and `304 Not Modified` responses
+must not carry content. Strip a buffered body (or convert a stream) to an
+empty response; other results pass through.
+"""
+function _apply_bodyless_semantics(result)
+    result isa Response &&
+        return isempty(result.body) ? result : _unchecked_response(result.status, result.headers, "")
+    result isa StreamResponse &&
+        return _unchecked_response(result.status, result.headers, "")
+    return result
+end
+
+"""
     process(ctx::RequestContext, request) → Response
 
 Run the full pipeline: attach services to the request context, dispatch the

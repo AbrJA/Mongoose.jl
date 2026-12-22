@@ -52,12 +52,28 @@ function (mw::Etag)(request::Request, next::Function)
         inm = get(request.headers, "if-none-match", nothing)
         if inm !== nothing && _etag_cmp(tag, inm, true)
             return request.method in (:get, :head) ?
-                Response(304, Headers(["ETag" => tag]), "") :
+                _etag_304_response(response, tag) :
                 Response(412, Pair{String,String}[], "")
         end
     end
 
     return mergeheaders(response, ["ETag" => tag])
+end
+
+# RFC 9110 §15.4.5: a 304 MUST carry the validator/caching headers that a 200
+# would have carried (Cache-Control, Content-Location, Date, ETag, Expires,
+# Vary); never Content-Type/Content-Encoding/Content-Length.
+function _etag_304_response(response::Response, tag::String)::Response
+    hs = Pair{String,String}[]
+    for p in response.headers
+        name = p.first
+        if _key_eq(name, "cache-control") || _key_eq(name, "content-location") ||
+           _key_eq(name, "date") || _key_eq(name, "expires") || _key_eq(name, "vary")
+            push!(hs, p)
+        end
+    end
+    push!(hs, "ETag" => tag)
+    return Response(304, hs, "")
 end
 
 # --- ETag derivation (FNV-1a 64-bit, deterministic across restarts) ---

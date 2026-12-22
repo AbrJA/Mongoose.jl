@@ -161,6 +161,140 @@ end
     return p.buf != C_NULL && Kernel.bytesequal(p.buf, Int(p.len), "HTTP/1.1")
 end
 
+@inline function _is_http10(msg::MgHttpMessage)::Bool
+    p = msg.proto
+    return p.buf != C_NULL && Kernel.bytesequal(p.buf, Int(p.len), "HTTP/1.0")
+end
+
+# Pointer-backed byte view for Host header validation (zero allocation).
+struct _AuthorityBytes
+    buf::Ptr{UInt8}
+    len::Int
+end
+@inline Base.length(a::_AuthorityBytes) = a.len
+@inline Base.getindex(a::_AuthorityBytes, i::Int) = unsafe_load(a.buf, i)
+
+@inline _is_hex_byte(b::UInt8)::Bool =
+    (UInt8('0') <= b <= UInt8('9')) || (UInt8('a') <= b <= UInt8('f')) ||
+    (UInt8('A') <= b <= UInt8('F'))
+
+@inline function _is_reg_name_byte(b::UInt8)::Bool
+    return (UInt8('0') <= b <= UInt8('9')) || (UInt8('A') <= b <= UInt8('Z')) ||
+           (UInt8('a') <= b <= UInt8('z')) ||
+           b == UInt8('-') || b == UInt8('.') || b == UInt8('_') || b == UInt8('~') ||
+           b == UInt8('!') || b == UInt8('$') || b == UInt8('&') || b == UInt8('\'') ||
+           b == UInt8('(') || b == UInt8(')') || b == UInt8('*') || b == UInt8('+') ||
+           b == UInt8(',') || b == UInt8(';') || b == UInt8('=')
+end
+
+function _valid_reg_name(bytes, lo::Int, hi::Int)::Bool
+    lo <= hi || return false
+    i = lo
+    while i <= hi
+        b = bytes[i]
+        if b == UInt8('%')
+            (i + 2 <= hi && _is_hex_byte(bytes[i + 1]) && _is_hex_byte(bytes[i + 2])) ||
+                return false
+            i += 3
+        elseif _is_reg_name_byte(b)
+            i += 1
+        else
+            return false
+        end
+    end
+    return true
+end
+
+function _valid_ip_literal(bytes, lo::Int, hi::Int)::Bool
+    lo <= hi || return false
+    b0 = bytes[lo]
+    if b0 == UInt8('v') || b0 == UInt8('V')
+        i = lo + 1
+        hstart = i
+        while i <= hi && _is_hex_byte(bytes[i])
+            i += 1
+        end
+        i > hstart || return false
+        (i <= hi && bytes[i] == UInt8('.')) || return false
+        i += 1
+        rest = i
+        while i <= hi
+            b = bytes[i]
+            (_is_reg_name_byte(b) || b == UInt8(':')) || return false
+            i += 1
+        end
+        return i > rest
+    end
+    has_colon = false
+    i = lo
+    while i <= hi
+        b = bytes[i]
+        if b == UInt8(':')
+            has_colon = true
+            i += 1
+        elseif _is_hex_byte(b) || b == UInt8('.')
+            i += 1
+        elseif b == UInt8('%')
+            # IPv6 zone id ([fe80::1%25eth0] or [fe80::1%eth0])
+            i += 1
+            i <= hi || return false
+            if i + 1 <= hi && bytes[i] == UInt8('2') && bytes[i + 1] == UInt8('5')
+                i += 2
+            end
+            zstart = i
+            while i <= hi
+                c = bytes[i]
+                ok = (UInt8('0') <= c <= UInt8('9')) || (UInt8('A') <= c <= UInt8('Z')) ||
+                     (UInt8('a') <= c <= UInt8('z')) || c == UInt8('-') ||
+                     c == UInt8('.') || c == UInt8('_') || c == UInt8('~')
+                ok || return false
+                i += 1
+            end
+            i > zstart || return false
+            break
+        else
+            return false
+        end
+    end
+    return has_colon
+end
+
+# RFC 9110 §7.2 / RFC 3986 authority: reg-name or IP-literal plus optional port.
+function _valid_authority_bytes(bytes, lo::Int, hi::Int)::Bool
+    hi < lo && return false
+    if bytes[lo] == UInt8('[')
+        close = 0
+        j = lo + 1
+        while j <= hi
+            if bytes[j] == UInt8(']')
+                close = j
+                break
+            end
+            j += 1
+        end
+        close == 0 && return false
+        _valid_ip_literal(bytes, lo + 1, close - 1) || return false
+        i = close + 1
+    else
+        j = lo
+        while j <= hi && bytes[j] != UInt8(':')
+            j += 1
+        end
+        _valid_reg_name(bytes, lo, j - 1) || return false
+        i = j
+    end
+    if i <= hi
+        bytes[i] == UInt8(':') || return false
+        i += 1
+        while i <= hi
+            b = bytes[i]
+            (UInt8('0') <= b <= UInt8('9')) || return false
+            i += 1
+        end
+    end
+    return true
+end
+
 # RFC 9112 §3.2: an HTTP/1.1 request needs exactly one valid Host header.
 function _valid_host(msg::MgHttpMessage)::Bool
     count = 0
@@ -171,17 +305,16 @@ function _valid_host(msg::MgHttpMessage)::Bool
         count > 1 && return false
         v = h.val
         (v.buf == C_NULL || v.len == 0) && return false
-        @inbounds for i in 1:Int(v.len)
-            b = unsafe_load(v.buf, i)
-            (b <= UInt8(' ') || b == UInt8(0x7f) || b == UInt8(',')) && return false
-        end
+        _valid_authority_bytes(_AuthorityBytes(v.buf, Int(v.len)), 1, Int(v.len)) ||
+            return false
     end
     return count == 1
 end
 
-# RFC 9112 §3.2.2: accept absolute-form request targets (http/https), routing
-# on the origin-form path (+ query).
-function _origin_target(uri::String)::String
+# RFC 9112 §3.2.2: accept absolute-form request targets (http/https), validating
+# the authority and routing on the origin-form path (+ query). Returns nothing
+# for malformed authority.
+function _origin_target(uri::String)::Union{Nothing,String}
     off = Kernel._starts_ci(uri, "http://") ? 8 :
           Kernel._starts_ci(uri, "https://") ? 9 : 0
     off == 0 && return uri
@@ -189,11 +322,13 @@ function _origin_target(uri::String)::String
     i = off
     @inbounds while i <= n
         b = codeunit(uri, i)
-        b == UInt8('/') && return String(SubString(uri, i, n))
-        b == UInt8('?') && return "/" * String(SubString(uri, i, n))
+        (b == UInt8('/') || b == UInt8('?')) && break
         i += 1
     end
-    return "/"
+    _valid_authority_bytes(codeunits(uri), off, i - 1) || return nothing
+    i > n && return "/"
+    codeunit(uri, i) == UInt8('/') && return String(SubString(uri, i, n))
+    return "/" * String(SubString(uri, i, n))
 end
 
 function preprocess_http(server::AbstractServer, conn::MgConnection, ev_data::Ptr{Cvoid})::Union{Nothing,Request}
@@ -201,6 +336,14 @@ function preprocess_http(server::AbstractServer, conn::MgConnection, ev_data::Pt
     # A complete request arrived: it no longer counts against the timeouts.
     delete!(server.runtime.awaiting_headers, conn)
     delete!(server.runtime.awaiting_body, conn)
+
+    # RFC 9112 §2.3: only HTTP/1.0 and HTTP/1.1 are implemented → 505 otherwise.
+    if !_is_http11(msg) && !_is_http10(msg)
+        rid = resolve_request_id(server, get(parse_headers(msg), "x-request-id", nothing))
+        send_http_response!(conn, Response(Plain, "505 HTTP Version Not Supported"; status=505), rid)
+        mgjl_conn_close_after_send(conn)
+        return nothing
+    end
 
     # Header-size cap: complete-but-oversized headers get a clean 431 (the
     # incomplete case is dropped by the sweep before more is buffered).
@@ -220,7 +363,14 @@ function preprocess_http(server::AbstractServer, conn::MgConnection, ev_data::Pt
         mgjl_conn_close_after_send(conn)
         return nothing
     end
-    uri = _origin_target(uri)
+    target = _origin_target(uri)
+    if target === nothing
+        rid = resolve_request_id(server, get(parse_headers(msg), "x-request-id", nothing))
+        send_http_response!(conn, Response(Plain, "400 Bad Request"; status=400), rid)
+        mgjl_conn_close_after_send(conn)
+        return nothing
+    end
+    uri = target
 
     # RFC 9112 §3.2.4: asterisk-form is only for a server-wide OPTIONS.
     if method === :options && uri == "*"
@@ -380,6 +530,11 @@ function invoke_http(server::AbstractServer, req::Request)
     # Streams become an empty buffered response carrying the content type.
     if req.method === :head
         return Kernel._apply_head_semantics(res)
+    end
+    if res isa Response && (res.status == 204 || res.status == 304)
+        return Kernel._apply_bodyless_semantics(res)
+    elseif res isa StreamResponse && (res.status == 204 || res.status == 304)
+        return Kernel._apply_bodyless_semantics(res)
     end
     return res
 end

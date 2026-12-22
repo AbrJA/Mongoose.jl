@@ -144,3 +144,35 @@ end
         @test HTTP.header(h, "ETag") == HTTP.header(g, "ETag")
     end
 end
+
+@testset "ETag: 304 preserves RFC 9110 §15.4.5 headers" begin
+    app = App()
+    route!(app, :get, "/cached") do req
+        Response(200, [
+            "Cache-Control" => "max-age=60",
+            "Content-Location" => "/cached",
+            "Date" => "Tue, 21 Dec 2026 00:00:00 GMT",
+            "Expires" => "Wed, 21 Oct 2026 07:28:00 GMT",
+            "Vary" => "Accept-Encoding",
+            "Content-Type" => "text/plain",
+            "Content-Encoding" => "identity",
+            "X-Other" => "drop-me",
+        ], "cached body")
+    end
+    app = use(app, etag())
+    client = Mongoose.FakeTransport(app)
+    r1 = client(:get, "/cached")
+    tag = get(r1.headers, "etag", "")
+    @test !isempty(tag)
+    r = client(:get, "/cached"; headers=["If-None-Match" => tag])
+    @test r.status == 304
+    @test isempty(r.body)
+    @test get(r.headers, "etag", "") == tag
+    for h in ("Cache-Control", "Content-Location", "Date", "Expires", "Vary")
+        @test get(r.headers, h, "") == get(r1.headers, h, "")
+    end
+    @test !haskey(r.headers, "content-type")
+    @test !haskey(r.headers, "content-encoding")
+    @test !haskey(r.headers, "content-length")
+    @test !haskey(r.headers, "x-other")
+end

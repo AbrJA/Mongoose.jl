@@ -1,7 +1,8 @@
 # RFC conformance at the wire level: Host requirement (RFC 9112 §3.2),
 # absolute-form target (§3.2.2), OPTIONS * (§3.2.4), Date (RFC 9110 §6.6.1),
 # 401 WWW-Authenticate (§15.5.2), 501 for unknown methods (§15.6.2),
-# Expect: 100-continue (§10.1.1), auto-HEAD (§9.1).
+# Expect: 100-continue (§10.1.1), auto-HEAD (§9.1), strict Host/authority,
+# repeated-field combining (§5.3), 505 versions (§2.3), bodyless 204/304.
 
 using Sockets
 
@@ -23,6 +24,13 @@ end
     route!(s, :get, "/raw401") do req; Response(401, Pair{String,String}[], "no") end
     route!(s, :post, "/echo") do req; text("got:$(req.body)") end
     route!(s, :get, "/onlyget") do req; text("head me") end
+    route!(s, :get, "/host") do req; text(get(req.headers, "host", "")) end
+    route!(s, :get, "/hdr") do req; text(get(req.headers, "accept-encoding", "")) end
+    route!(s, :get, "/xhdr") do req; text(get(req.headers, "x-test", "")) end
+    route!(s, :get, "/nocontent") do req; Response(204, Pair{String,String}[], "should-vanish") end
+    route!(s, :get, "/notmodified") do req
+        Response(304, ["ETag" => "\"x\""], "should-vanish")
+    end
     s = use(s, etag())
     s = use(s, bearer("tok"); paths=["/bear"])
     s = use(s, apikey("k"); paths=["/key"])
@@ -40,6 +48,25 @@ end
             # HTTP/1.0 does not require Host.
             r = _raw_http(port, "GET / HTTP/1.0\r\nConnection: close\r\n\r\n")
             @test startswith(r, "HTTP/1.1 200")
+
+            # Strict authority syntax (RFC 3986 / RFC 9110 §7.2).
+            for bad in ("a/b", "a?b", "a#b", "a@b", "a:xyz", "a:1:2", "[bad]", "[]", "%ZZ")
+                r = _raw_http(port, "GET / HTTP/1.1\r\nHost: $bad\r\nConnection: close\r\n\r\n")
+                @test startswith(r, "HTTP/1.1 400")
+            end
+            for good in ("example.com:8080", "[::1]:8080", "[2001:db8::1]", "EXAMPLE.com.")
+                r = _raw_http(port, "GET / HTTP/1.1\r\nHost: $good\r\nConnection: close\r\n\r\n")
+                @test startswith(r, "HTTP/1.1 200")
+            end
+        end
+
+        @testset "HTTP version unsupported → 505 (RFC 9112 §2.3)" begin
+            for ver in ("HTTP/2.0", "HTTP/9.9", "HTTP/0.9", "HTTP/1.2")
+                r = _raw_http(port, "GET / $ver\r\nHost: x\r\nConnection: close\r\n\r\n")
+                @test startswith(r, "HTTP/1.1 505")
+            end
+            r = _raw_http(port, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            @test startswith(r, "HTTP/1.1 505")
         end
 
         @testset "absolute-form target (RFC 9112 §3.2.2)" begin
@@ -50,6 +77,36 @@ end
             @test endswith(r, "1")
             r = _raw_http(port, "GET https://example.com/q?a=2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
             @test endswith(r, "2")
+
+            # The target authority replaces the client Host (RFC 9112 §3.2.2).
+            r = _raw_http(port, "GET http://target.example:8080/host HTTP/1.1\r\nHost: wrong.example\r\nConnection: close\r\n\r\n")
+            @test startswith(r, "HTTP/1.1 200")
+            @test endswith(r, "target.example:8080")
+
+            # Malformed authority in an absolute-form target → 400.
+            r = _raw_http(port, "GET http://bad:xyz/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            @test startswith(r, "HTTP/1.1 400")
+        end
+
+        @testset "Repeated request field lines combine (RFC 9110 §5.3)" begin
+            r = _raw_http(port, "GET /hdr HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n" *
+                                 "Accept-Encoding: br;q=0.5\r\nConnection: close\r\n\r\n")
+            @test startswith(r, "HTTP/1.1 200")
+            @test endswith(r, "gzip, br;q=0.5")
+
+            r = _raw_http(port, "GET /xhdr HTTP/1.1\r\nHost: x\r\nX-Test: one\r\n" *
+                                 "X-Test: two\r\nConnection: close\r\n\r\n")
+            @test startswith(r, "HTTP/1.1 200")
+            @test endswith(r, "one, two")
+        end
+
+        @testset "204/304 responses carry no body (RFC 9110 §15.4.5/§15.5.5)" begin
+            r204 = _raw_http(port, "GET /nocontent HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            @test startswith(r204, "HTTP/1.1 204")
+            @test !occursin("should-vanish", r204)
+            r304 = _raw_http(port, "GET /notmodified HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            @test startswith(r304, "HTTP/1.1 304")
+            @test !occursin("should-vanish", r304)
         end
 
         @testset "OPTIONS * (RFC 9112 §3.2.4)" begin

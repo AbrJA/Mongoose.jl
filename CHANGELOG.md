@@ -66,6 +66,26 @@ All notable changes to Mongoose.jl are documented here. The format is based on
   exact `getwsendpoint` result, so custom routers keep working unchanged.
 
 ### Fixed
+- **RFC response/version/request-header conformance** — `204 No Content` and
+  `304 Not Modified` bodies are stripped at the transport (RFC 9110 §15.4.5/
+  §15.5.5); ETag `304` responses preserve the validator/cache headers a 200
+  would carry (`Cache-Control`, `Content-Location`, `Date`, `Expires`,
+  `Vary` plus `ETag`, RFC 9110 §15.4.5) without copying
+  `Content-Type`/`Content-Encoding`/`Content-Length`; unsupported HTTP
+  versions (e.g. `HTTP/2.0`, `HTTP/9.9`, `HTTP/1.2`) answer `505 HTTP Version
+  Not Supported` (RFC 9112 §2.3).
+- **Strict Host/authority validation (RFC 3986 / RFC 9110 §7.2)** — Host and
+  absolute-form targets validate reg-name/IP-literal/IPvFuture plus numeric
+  port (rejecting `/ ? # @`, invalid ports and malformed brackets); an
+  absolute-form target authority replaces the client `Host` in the Request
+  (RFC 9112 §3.2.2); malformed target authorities answer `400`.
+- **Repeated request field lines combine (RFC 9110 §5.3)** — duplicate request
+  headers are merged with `", "` (`Cookie` with `"; "`; `Set-Cookie` stays
+  separate) before handlers/middleware see them; no allocation when unique.
+- **`Accept-Encoding` negotiation (`compress()`)** — parses qvalues and
+  wildcards (`gzip;q=0`/`0.000` unacceptable, most-specific `*` vs `gzip`
+  match, case-insensitive), merges `Accept-Encoding` into an existing `Vary`
+  instead of skipping `Vary`, and matches header names case-insensitively.
 - **Response header-injection guard (RFC 9110 §5.5)** — `Response` and
   `StreamResponse` construction reject header names that are not tokens, values
   containing CR/LF/NUL/CTLs, and transport-owned `Content-Length`/
@@ -180,7 +200,9 @@ All notable changes to Mongoose.jl are documented here. The format is based on
   RFC 9110 §8.6 strictness needs a Mongoose_jll helper update.
 - Malformed framing (duplicate/invalid `Content-Length`, unknown
   `Transfer-Encoding`) is closed by the Mongoose C parser without a 400/501
-  response.
+  response. Duplicate `Connection` header lines are also dropped by the C
+  parser without a response (Julia-side repeated-field combining applies once
+  a request reaches the adapter).
 - HTTP/1.1 only; TLS 1.3 only (TLS 1.2 clients need a reverse proxy or a
   custom JLL). With `ws_ordered=false`, WS messages from one connection may
   run concurrently (ordering is guaranteed by the default `ws_ordered=true`).

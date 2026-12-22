@@ -15,7 +15,7 @@ function adapt_request(msg::MgHttpMessage;
                        remote_addr::Union{Nothing,String}=nothing)::Request
     method = parse_method(msg.method)
     uri = to_string(msg.uri)
-    headers = parse_headers(msg)
+    headers = _adapted_headers(msg)
     body = body_of(msg)
     path = Kernel._path_of(uri)
     # Query is parsed lazily from the raw string on first access.
@@ -30,11 +30,66 @@ Fast-path adapter reusing pre-extracted method and URI (avoids redundant C→Jul
 """
 function adapt_request(msg::MgHttpMessage, method::Symbol, uri::String;
                        remote_addr::Union{Nothing,String}=nothing)::Request
-    headers = parse_headers(msg)
+    headers = _adapted_headers(msg)
     body = body_of(msg)
     path = Kernel._path_of(uri)
     return Request(method, uri, path, nothing, to_string(msg.query),
                    headers, body, nothing, nothing, remote_addr)
+end
+
+# --- Request header normalization (RFC 9110 §5.3) / absolute-form Host ---
+
+@inline function _adapted_headers(msg::MgHttpMessage)::Headers
+    headers = Kernel._combine_request_headers(parse_headers(msg))
+    authority = _absolute_authority(msg)
+    return authority === nothing ? headers : _with_host(headers, authority)
+end
+
+@inline function _prefix_ci(buf::Ptr{UInt8}, len::Int, prefix::String)::Bool
+    ncodeunits(prefix) <= len || return false
+    @inbounds for k in 1:ncodeunits(prefix)
+        b = unsafe_load(buf, k)
+        l = (UInt8('A') <= b <= UInt8('Z')) ? b + UInt8(0x20) : b
+        l == codeunit(prefix, k) || return false
+    end
+    return true
+end
+
+# RFC 9112 §3.2.2: absolute-form target authority (http/https URI).
+@inline function _absolute_authority(msg::MgHttpMessage)::Union{Nothing,String}
+    u = msg.uri
+    len = Int(u.len)
+    (u.buf == C_NULL || len < 8) && return nothing
+    buf = u.buf
+    off = _prefix_ci(buf, len, "http://") ? 8 :
+          _prefix_ci(buf, len, "https://") ? 9 : 0
+    off == 0 && return nothing
+    i = off
+    while i <= len
+        b = unsafe_load(buf, i)
+        (b == UInt8('/') || b == UInt8('?')) && break
+        i += 1
+    end
+    i > off || return nothing
+    return unsafe_string(buf + off - 1, i - off)
+end
+
+function _with_host(headers::Headers, authority::String)::Headers
+    out = Pair{String,String}[]
+    sizehint!(out, length(headers.data) + 1)
+    replaced = false
+    for p in headers.data
+        if Kernel._key_eq(p.first, "host")
+            if !replaced
+                push!(out, "host" => authority)
+                replaced = true
+            end
+        else
+            push!(out, p)
+        end
+    end
+    replaced || push!(out, "host" => authority)
+    return Headers(out)
 end
 
 # --- Request body extraction ---

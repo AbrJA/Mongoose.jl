@@ -507,3 +507,29 @@ _mp_test_req(body::String, ct::String="multipart/form-data; boundary=B") =
         @test Mongoose.Kernel._extract_boundary("not a content type") == ""
     end
 end
+
+@testset "request header combining (RFC 9110 §5.3)" begin
+    C = Mongoose.Kernel._combine_request_headers
+    h = Headers([
+        "Accept-Encoding" => "gzip",
+        "accept-encoding" => "br;q=0.5",
+        "Connection" => "keep-alive",
+        "Connection" => "close",
+        "Cookie" => "a=1",
+        "Cookie" => "b=2",
+        "Set-Cookie" => "x=1",
+        "Set-Cookie" => "x=2",
+        "X-Empty" => "",
+        "x-empty" => "v",
+    ])
+    c = C(h)
+    @test get(c, "accept-encoding", "") == "gzip, br;q=0.5"
+    @test get(c, "connection", "") == "keep-alive, close"
+    @test get(c, "cookie", "") == "a=1; b=2"
+    @test [p.second for p in c if lowercase(p.first) == "set-cookie"] == ["x=1", "x=2"]
+    @test get(c, "x-empty", "") == "v"
+    @test count(p -> lowercase(p.first) == "accept-encoding", c) == 1
+
+    unique = Headers(["A" => "1", "B" => "2"])
+    @test C(unique) === unique
+end
