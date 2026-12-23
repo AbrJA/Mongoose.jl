@@ -51,6 +51,8 @@ using Mongoose
         include("routing/query.jl")
         include("routing/pluggable.jl")
         include("routing/compiled.jl")
+        include("routing/static_router.jl")
+        include("routing/differential.jl")
     end
 
     # ── Middleware: each component against a live server ──
@@ -63,6 +65,7 @@ using Mongoose
         include("middleware/metrics.jl")
         include("middleware/security.jl")
         include("middleware/etag.jl")
+        include("middleware/compress.jl")
         include("middleware/pipeline.jl")
         include("middleware/path.jl")
         include("middleware/edge.jl")
@@ -85,6 +88,7 @@ using Mongoose
         include("http/errors.jl")
         include("http/formats.jl")
         include("http/streaming.jl")
+        include("http/rfc.jl")
     end
 
     @testset "Static Files" begin
@@ -94,6 +98,9 @@ using Mongoose
     @testset "WebSocket" begin
         include("websocket/websocket.jl")
         include("websocket/edge.jl")
+        include("websocket/middleware.jl")
+        include("websocket/client.jl")
+        include("websocket/params.jl")
     end
 
     @testset "TLS" begin

@@ -9,22 +9,48 @@
 
     Headers are stored as a `Vector{Pair{String,String}}` and serialized
     to wire format only when sent. Middleware can inspect and modify headers
-    before they reach the client.
+    before they reach the client. The status code must be an HTTP status in
+    `100..599` (other values throw `ArgumentError`).
 """
+@inline _validated_response_headers(h::Headers)::Headers =
+    (_validate_response_headers(h.data); h)
+
+@inline function _check_status(status::Int)::Int
+    (100 <= status <= 599) ||
+        throw(ArgumentError("HTTP status code must be in 100..599, got $status"))
+    return status
+end
+
+@inline function _validated_content_type(ct::String)::String
+    _valid_response_value(ct) ||
+        throw(ArgumentError("content type contains control characters"))
+    return ct
+end
+
 struct Response
     status::Int
     headers::Headers
     body::Union{String,Vector{UInt8}}
 
     Response(status::Int, headers::Headers, body::AbstractString) =
-        new(status, headers, String(body))
+        new(_check_status(status), _validated_response_headers(headers), String(body))
     Response(status::Int, headers::Headers, body::AbstractVector{UInt8}) =
-        new(status, headers, Vector{UInt8}(body))
+        new(_check_status(status), _validated_response_headers(headers), Vector{UInt8}(body))
     Response(status::Int, headers::Vector{Pair{String,String}}, body::AbstractString) =
-        new(status, Headers(headers), String(body))
+        Response(status, Headers(headers), String(body))
     Response(status::Int, headers::Vector{Pair{String,String}}, body::AbstractVector{UInt8}) =
-        new(status, Headers(headers), Vector{UInt8}(body))
+        Response(status, Headers(headers), Vector{UInt8}(body))
+
+    # Internal-only: transport rebuilds of an existing response (Connection echo,
+    # X-Request-Id, HEAD strip). Serialization skips invalid fields anyway.
+    Response(::Val{:unchecked}, status::Int, headers::Headers, body::AbstractString) =
+        new(_check_status(status), headers, String(body))
+    Response(::Val{:unchecked}, status::Int, headers::Headers, body::AbstractVector{UInt8}) =
+        new(_check_status(status), headers, Vector{UInt8}(body))
 end
+
+@inline _unchecked_response(status::Int, headers::Headers, body)::Response =
+    Response(Val(:unchecked), status, headers, body)
 
 Base.:(==)(a::Response, b::Response) =
     a.status == b.status && a.headers == b.headers && a.body == b.body
@@ -55,7 +81,16 @@ any same-named pair the original carried.
 """
 @inline function mergeheaders(h::Headers, extra::Pair{String,String};
                               prepend::Bool=false)
-    return mergeheaders(h, [extra]; prepend=prepend)
+    n = length(h.data)
+    merged = Vector{Pair{String,String}}(undef, n + 1)
+    if prepend
+        @inbounds merged[1] = extra
+        copyto!(merged, 2, h.data, 1, n)
+    else
+        copyto!(merged, 1, h.data, 1, n)
+        @inbounds merged[n + 1] = extra
+    end
+    return Headers(merged)
 end
 
 @inline function mergeheaders(h::Headers, extra::AbstractVector{<:Pair{String,String}};
@@ -72,16 +107,33 @@ end
     return Headers(merged)
 end
 
+# Validate only the newly merged pairs: headers already on `res` were checked
+# at construction (or will be dropped by `formatheaders` if injected via
+# `push!`), so middleware chains stay O(k) instead of O(k²) byte scans.
+@inline function _validate_merged_headers(extra::Pair{String,String})::Pair{String,String}
+    _valid_response_header(extra.first, extra.second) ||
+        _invalid_response_header(extra.first, extra.second)
+    return extra
+end
+@inline function _validate_merged_headers(extra::AbstractVector{<:Pair{String,String}})
+    for p in extra
+        _valid_response_header(p.first, p.second) ||
+            _invalid_response_header(p.first, p.second)
+    end
+    return extra
+end
 @inline function mergeheaders(res::Response,
                               extra::Union{Pair{String,String},AbstractVector{<:Pair{String,String}}};
                               prepend::Bool=false)
-    return Response(res.status, mergeheaders(res.headers, extra; prepend=prepend), res.body)
+    _validate_merged_headers(extra)
+    return _unchecked_response(res.status,
+        mergeheaders(res.headers, extra; prepend=prepend), res.body)
 end
 
 # --- Primary ergonomic constructor: status + body ---
 
 """
-    Response(status, body; headers=[]) → Response
+    Response(status, body; headers=Headers()) → Response
 
 Create a plain-text response.
 
@@ -97,7 +149,8 @@ function Response(status::Int, body::Union{String,Vector{UInt8}};
     # Keep bare responses consistent with `text()`/`Response(Plain, …)`:
     # a non-empty body gets a default Content-Type unless one is provided.
     if !isempty(body) && !haskey(h, "content-type")
-        h = mergeheaders(h, [contenttypepair(Plain)])
+        cp = contenttypepair(Plain)
+        h = isempty(h.data) ? Headers(Pair{String,String}[cp]) : mergeheaders(h, cp)
     end
     return Response(status, h, body)
 end
@@ -118,7 +171,10 @@ Response(Html, "<h1>Hello</h1>"; status=200)
 function Response(::Type{T}, body; status::Int=200,
                   headers=Headers()) where {T<:AbstractFormat}
     rendered = body isa String ? body : encode(T, body)
-    merged = mergeheaders(asheaders(headers), [contenttypepair(T)]; prepend=true)
+    h = asheaders(headers)
+    cp = contenttypepair(T)
+    merged = isempty(h.data) ? Headers(Pair{String,String}[cp]) :
+             mergeheaders(h, cp; prepend=true)
     return Response(status, merged, rendered)
 end
 
@@ -214,23 +270,25 @@ end
     end
     ```
 """
-struct StreamResponse
+struct StreamResponse{P}
     status::Int
     content_type::String
     headers::Headers
-    producer::Function  # (writer::StreamWriter) -> nothing
+    producer::P  # (writer::StreamWriter) -> nothing
 end
 
-function StreamResponse(producer::Function, status::Int, content_type::String;
-                        headers=Headers())
-    return StreamResponse(status, content_type, asheaders(headers), producer)
+function StreamResponse(producer::P, status::Int, content_type::String;
+                        headers=Headers()) where {P}
+    return StreamResponse{P}(status, _validated_content_type(content_type),
+                             _validated_response_headers(asheaders(headers)), producer)
 end
 
 # Convenience: StreamResponse(200, "text/event-stream") do writer ... end
-function StreamResponse(producer::Function, status::Int=200;
+function StreamResponse(producer::P, status::Int=200;
                         content_type::String="application/octet-stream",
-                        headers=Headers())
-    return StreamResponse(status, content_type, asheaders(headers), producer)
+                        headers=Headers()) where {P}
+    return StreamResponse{P}(status, _validated_content_type(content_type),
+                             _validated_response_headers(asheaders(headers)), producer)
 end
 
 function Base.show(io::IO, resp::StreamResponse)

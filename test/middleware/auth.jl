@@ -2,8 +2,8 @@ import Base64
 @testset "Bearer auth" begin
     @testset "Valid token passes" begin
         s = App()
-        get!(s, "/secure") do req; text("secret") end
-        use!(s, bearer(token -> token == "valid-token"))
+        route!(s, :get, "/secure") do req; text("secret") end
+        s = use(s, bearer(token -> token == "valid-token"))
 
         with_server(s) do port
             resp = HTTP.get("http://127.0.0.1:$port/secure";
@@ -16,8 +16,8 @@ import Base64
 
     @testset "Missing auth header returns 401" begin
         s = App()
-        get!(s, "/secure") do req; text("secret") end
-        use!(s, bearer(token -> token == "valid-token"))
+        route!(s, :get, "/secure") do req; text("secret") end
+        s = use(s, bearer(token -> token == "valid-token"))
 
         with_server(s) do port
             resp = HTTP.get("http://127.0.0.1:$port/secure"; status_exception=false)
@@ -25,23 +25,24 @@ import Base64
         end
     end
 
-    @testset "Invalid token returns 403" begin
+    @testset "Invalid token returns 401 (RFC 6750 §3.1)" begin
         s = App()
-        get!(s, "/secure") do req; text("secret") end
-        use!(s, bearer(token -> token == "valid-token"))
+        route!(s, :get, "/secure") do req; text("secret") end
+        s = use(s, bearer(token -> token == "valid-token"))
 
         with_server(s) do port
             resp = HTTP.get("http://127.0.0.1:$port/secure";
                 status_exception=false,
                 headers=["Authorization" => "Bearer wrong-token"])
-            @test resp.status == 403
+            @test resp.status == 401
+            @test HTTP.header(resp, "WWW-Authenticate") == "Bearer"
         end
     end
 
     @testset "Invalid scheme returns 401" begin
         s = App()
-        get!(s, "/secure") do req; text("secret") end
-        use!(s, bearer(token -> true))
+        route!(s, :get, "/secure") do req; text("secret") end
+        s = use(s, bearer(token -> true))
 
         with_server(s) do port
             resp = HTTP.get("http://127.0.0.1:$port/secure";
@@ -55,8 +56,8 @@ end
 @testset "API Key auth" begin
     @testset "Valid key passes" begin
         s = App()
-        get!(s, "/api") do req; text("data") end
-        use!(s, apikey(keys=Set(["key-123", "key-456"])))
+        route!(s, :get, "/api") do req; text("data") end
+        s = use(s, apikey(keys=Set(["key-123", "key-456"])))
 
         with_server(s) do port
             resp = HTTP.get("http://127.0.0.1:$port/api";
@@ -68,8 +69,8 @@ end
 
     @testset "Missing key returns 401" begin
         s = App()
-        get!(s, "/api") do req; text("data") end
-        use!(s, apikey(keys=Set(["key-123"])))
+        route!(s, :get, "/api") do req; text("data") end
+        s = use(s, apikey(keys=Set(["key-123"])))
 
         with_server(s) do port
             resp = HTTP.get("http://127.0.0.1:$port/api"; status_exception=false)
@@ -79,8 +80,8 @@ end
 
     @testset "Invalid key returns 401" begin
         s = App()
-        get!(s, "/api") do req; text("data") end
-        use!(s, apikey(keys=Set(["key-123"])))
+        route!(s, :get, "/api") do req; text("data") end
+        s = use(s, apikey(keys=Set(["key-123"])))
 
         with_server(s) do port
             resp = HTTP.get("http://127.0.0.1:$port/api";
@@ -101,8 +102,8 @@ end
                apikey(keys=Set(["key-123"])),
                apikey(keys=["key-123"]))
         app = App()
-        use!(app, mw)
-        get!(app, "/") do req; text("ok") end
+        app = use(app, mw)
+        route!(app, :get, "/") do req; text("ok") end
         client = Mongoose.FakeTransport(app)
         @test client(:get, "/"; headers=["x-api-key" => "key-123"]).status == 200
         @test client(:get, "/"; headers=["x-api-key" => "wrong"]).status == 401
@@ -110,8 +111,8 @@ end
 
     # Custom header name on the positional form.
     app = App()
-    use!(app, apikey("key-123"; header_name="X-Api-Token"))
-    get!(app, "/") do req; text("ok") end
+    app = use(app, apikey("key-123"; header_name="X-Api-Token"))
+    route!(app, :get, "/") do req; text("ok") end
     client = Mongoose.FakeTransport(app)
     @test client(:get, "/"; headers=["x-api-token" => "key-123"]).status == 200
     @test client(:get, "/"; headers=["x-api-key" => "key-123"]).status == 401
@@ -120,8 +121,8 @@ end
 @testset "Constant-Time Auth" begin
     @testset "bearer with string uses constant-time comparison" begin
         app = App()
-        use!(app, bearer("secret-token-123"))
-        get!(app, "/") do req; text("ok") end
+        app = use(app, bearer("secret-token-123"))
+        route!(app, :get, "/") do req; text("ok") end
 
         client = Mongoose.FakeTransport(app)
 
@@ -129,9 +130,10 @@ end
         resp = client(:get, "/"; headers=["authorization" => "Bearer secret-token-123"])
         @test resp.status == 200
 
-        # Invalid token
+        # Invalid token → 401 challenge (RFC 6750 §3.1)
         resp = client(:get, "/"; headers=["authorization" => "Bearer wrong-token"])
-        @test resp.status == 403
+        @test resp.status == 401
+        @test get(resp.headers, "www-authenticate", "") == "Bearer"
 
         # Missing header
         resp = client(:get, "/")
@@ -140,8 +142,8 @@ end
 
     @testset "apikey uses constant-time comparison" begin
         app = App()
-        use!(app, apikey(keys=Set(["key-abc-123"])))
-        get!(app, "/") do req; text("ok") end
+        app = use(app, apikey(keys=Set(["key-abc-123"])))
+        route!(app, :get, "/") do req; text("ok") end
 
         client = Mongoose.FakeTransport(app)
 
@@ -155,10 +157,10 @@ end
 
 @testset "Basic auth" begin
     app = App()
-    get!(app, "/secure") do req
+    route!(app, :get, "/secure") do req
         text("secret data")
     end
-    use!(app, basicauth("admin", "hunter2"))
+    app = use(app, basicauth("admin", "hunter2"))
 
     with_server(app) do port
         base = "http://127.0.0.1:$port"
@@ -181,4 +183,11 @@ end
         @test ok.status == 200
         @test String(ok.body) == "secret data"
     end
+end
+
+@testset "BasicAuth builder guards" begin
+    @test_throws ArgumentError basicauth("admin", "pw"; realm="bad\r\nX-Evil: 1")
+    mw = basicauth("admin", "pw"; realm="ops")
+    @test startswith(mw.expected, "Basic ")
+    @test !isempty(mw.expected) && !occursin("\r", mw.expected)
 end

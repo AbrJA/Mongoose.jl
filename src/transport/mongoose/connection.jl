@@ -11,23 +11,77 @@ derives `Content-Length` itself, so string and byte bodies are framed
 identically and the connection keeps its response state (keep-alive safe).
 """
 function send_http_response!(conn::MgConnection, res::Response)
-    mgjl_http_reply_bin(conn, res.status, _header_block(res, nothing), res.body)
+    mgjl_http_reply_bin(conn, res.status, _header_block(res, nothing, false), res.body)
 end
 
 """
-    send_http_response!(conn, response, request_id)
+    send_http_response!(conn, response, request_id, echo_close=false)
 
-Send response with X-Request-Id header injected.
+Send response with `X-Request-Id` injected while formatting the header block.
+`request_id` is either a sanitized client string or the internal sequence
+number (`UInt64`, written digit-by-digit without a String allocation).
+`echo_close` emits `Connection: close` in the header block (no header-vector
+copy for the common request-close echo).
 """
-function send_http_response!(conn::MgConnection, res::Response, rid::String)
-    mgjl_http_reply_bin(conn, res.status, _header_block(res, rid), res.body)
+function send_http_response!(conn::MgConnection, res::Response,
+                             rid::Union{String,UInt64}, echo_close::Bool=false)
+    mgjl_http_reply_bin(conn, res.status, _header_block(res, rid, echo_close), res.body)
+end
+
+# Cached Date header value (poll-thread only: all sends happen on the loop).
+const _DATE_CACHE = Ref((Int64(-1), ""))
+
+@inline function _date_header_value()::String
+    t = floor(Int64, time())
+    c = _DATE_CACHE[]
+    c[1] == t && return c[2]
+    s = Kernel._http_date(t)
+    _DATE_CACHE[] = (t, s)
+    return s
+end
+
+# Minimal-allocation decimal writer: avoids `print(io, ::UInt64)` building an
+# intermediate digit String (verified 64 B saved per numeric request id).
+@inline function _write_uint64(io::IO, x::UInt64)::Nothing
+    if x == UInt64(0)
+        write(io, UInt8(0x30))
+        return nothing
+    end
+    p = UInt64(1)
+    @inbounds while p <= x ÷ UInt64(10)
+        p *= UInt64(10)
+    end
+    while p > UInt64(0)
+        d = x ÷ p
+        x -= d * p
+        write(io, UInt8(0x30) + UInt8(d))
+        p ÷= UInt64(10)
+    end
+    return nothing
+end
+
+@inline function _write_request_id(io::IO, rid::String)::Nothing
+    print(io, "X-Request-Id: ", rid, "\r\n")
+    return nothing
+end
+
+@inline function _write_request_id(io::IO, rid::UInt64)::Nothing
+    print(io, "X-Request-Id: ")
+    _write_uint64(io, rid)
+    print(io, "\r\n")
+    return nothing
 end
 
 # One buffer per response header block (no intermediate String concatenation).
-function _header_block(res::Response, rid::Union{Nothing,String})::String
-    io = IOBuffer(sizehint=128)
+function _header_block(res::Response, rid::Union{Nothing,String,UInt64}=nothing,
+                       echo_close::Bool=false)::String
+    io = IOBuffer(sizehint=160)
     formatheaders(io, res.headers.data)
-    rid !== nothing && print(io, "X-Request-Id: ", rid, "\r\n")
+    echo_close && print(io, "Connection: close\r\n")
+    # RFC 9110 §6.6.1: an origin server with a clock MUST send Date.
+    get(res.headers, "date", nothing) === nothing &&
+        print(io, "Date: ", _date_header_value(), "\r\n")
+    rid === nothing || _write_request_id(io, rid)
     return String(take!(io))
 end
 
@@ -42,10 +96,7 @@ itself.
 @inline function _response_wants_close(res::Response)::Bool
     value = get(res.headers, "connection", nothing)
     value === nothing && return false
-    for token in split(value, ',')
-        lowercase(strip(token)) == "close" && return true
-    end
-    return false
+    return Kernel._has_token(value, "close")
 end
 
 """
@@ -60,16 +111,17 @@ send_ws_frame!(conn::MgConnection, msg::Message) = send_ws_frame!(conn, msg.data
 # --- Streaming support ---
 
 """
-    StreamWriter — chunked-encoding writer fed by a task, drained by the loop.
+    StreamWriter — streaming body writer fed by a task, drained by the loop.
 
     `write` enqueues the raw payload onto the stream's channel; the event loop
-    drains the channel and frames each chunk with `mg_http_write_chunk` on the
-    poll thread. Producers therefore never touch the connection directly, and a
+    drains the channel and frames each chunk with `mg_http_write_chunk`
+    (HTTP/1.1) or raw `mg_send` close-delimited bytes (HTTP/1.0) on the poll
+    thread. Producers therefore never touch the connection directly, and a
     slow producer only blocks its own task (bounded channel = natural
     backpressure), never the event loop.
 
-    `close`/EOF pushes a `nothing` sentinel; the loop then sends the terminal
-    zero-length chunk and closes once the socket has drained.
+    `close`/EOF pushes a `nothing` sentinel; the loop then terminates framing
+    (terminal chunk for chunked, close-after-send for HTTP/1.0).
 """
 mutable struct StreamWriter <: IO
     channel::Channel{Union{Vector{UInt8},Nothing}}
@@ -108,31 +160,60 @@ end
 Base.isopen(w::StreamWriter) = w.open
 
 """
-    send_stream_response!(server, conn, resp)
+    _prepare_stream(resp) → StreamStart
 
-Initiate a chunked streaming response. Headers are sent immediately; the
-producer runs on its own task and writes chunks to a bounded channel which
-the event loop drains (`drain_streams!`). The poll thread never runs user
-code, so one slow stream cannot stall the server.
+Prepare a streamed reply in the caller's context: create the bounded chunk
+channel and spawn the producer task (concrete producer type). The poll thread
+later sends the headers and registers the stream (`send_stream_start!`), so a
+worker can prepare a stream without erasing its producer type.
 """
-function send_stream_response!(server::AbstractServer, conn::MgConnection, resp::StreamResponse)
-    io = IOBuffer(sizehint=192)
-    print(io, "HTTP/1.1 ", resp.status, " ", statusreason(resp.status), "\r\n",
-        "Content-Type: ", resp.content_type, "\r\n")
-    formatheaders(io, resp.headers.data)
-    write(io, "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
-    mg_send(conn, take!(io))
-
+function _prepare_stream(resp::StreamResponse{P}) where {P}
     chan = Channel{Union{Vector{UInt8},Nothing}}(64)
-    server.runtime.streams[Int(conn)] = ActiveStream(chan, conn, false)
-    producer = resp.producer
     # A producer must never run on the poll thread: a CPU-bound generator
     # (@async is sticky) would stall mg_mgr_poll, draining, and timeouts.
-    Threads.@spawn _run_stream(chan, producer)
+    Threads.@spawn _run_stream(chan, resp.producer)
+    return Kernel.StreamStart(chan, resp.status, resp.content_type, resp.headers)
+end
+
+"""
+    send_stream_start!(server, conn, start) → nothing
+
+Poll-thread side of a streamed reply: send the headers and register the stream
+so `drain_streams!` forwards the producer's chunks.
+"""
+function send_stream_start!(server::AbstractServer, conn::MgConnection, start::Kernel.StreamStart)
+    io = IOBuffer(sizehint=192)
+    ct = Kernel._valid_response_value(start.content_type) ? start.content_type : "application/octet-stream"
+    print(io, "HTTP/1.1 ", start.status, " ", statusreason(start.status), "\r\n",
+        "Content-Type: ", ct, "\r\n")
+    formatheaders(io, start.headers.data)
+    get(start.headers, "date", nothing) === nothing &&
+        print(io, "Date: ", _date_header_value(), "\r\n")
+    http10 = get(server.runtime.conn_http10, conn, false)
+    if http10
+        # RFC 9112 §6.1: never send Transfer-Encoding to an HTTP/1.0 request.
+        # The body is close-delimited raw bytes (`Connection: close`).
+        write(io, "Connection: close\r\n\r\n")
+    else
+        write(io, "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+    end
+    mg_send(conn, take!(io))
+    server.runtime.streams[Int(conn)] = ActiveStream(start.chan, conn, false, !http10)
     return nothing
 end
 
-function _run_stream(chan::Channel{Union{Vector{UInt8},Nothing}}, producer::Function)
+"""
+    send_stream_response!(server, conn, resp)
+
+Initiate a chunked streaming response on the poll thread (sync mode): prepare
+the stream and send its headers.
+"""
+function send_stream_response!(server::AbstractServer, conn::MgConnection, resp::StreamResponse{P}) where {P}
+    send_stream_start!(server, conn, _prepare_stream(resp))
+    return nothing
+end
+
+function _run_stream(chan::Channel{Union{Vector{UInt8},Nothing}}, producer::P) where {P}
     writer = StreamWriter(chan, true)
     try
         producer(writer)
@@ -172,13 +253,19 @@ function drain_streams!(server::AbstractServer)
             cap > 0 && _send_buffered(st.conn) >= cap && break
             chunk = take!(chan)
             if chunk === nothing
-                # Terminal chunk: also clears mongoose's response state.
-                mg_http_write_chunk(st.conn, UInt8[])
+                if st.chunked
+                    # Terminal chunk: also clears mongoose's response state.
+                    mg_http_write_chunk(st.conn, UInt8[])
+                end
                 mgjl_conn_close_after_send(st.conn)
                 push!(done, id)
                 break
             end
-            mg_http_write_chunk(st.conn, chunk)
+            if st.chunked
+                mg_http_write_chunk(st.conn, chunk)
+            elseif !isempty(chunk)
+                mg_send(st.conn, chunk)
+            end
         end
     end
     for id in done

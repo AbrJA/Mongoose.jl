@@ -15,11 +15,11 @@ function adapt_request(msg::MgHttpMessage;
                        remote_addr::Union{Nothing,String}=nothing)::Request
     method = parse_method(msg.method)
     uri = to_string(msg.uri)
-    headers = parse_headers(msg)
+    headers = _adapted_headers(msg)
     body = body_of(msg)
-    path = stripquery(uri)
+    path = Kernel._path_of(uri)
     # Query is parsed lazily from the raw string on first access.
-    return Request(method, uri, String(path), nothing, to_string(msg.query),
+    return Request(method, uri, path, nothing, to_string(msg.query),
                    headers, body, nothing, nothing, remote_addr)
 end
 
@@ -30,11 +30,66 @@ Fast-path adapter reusing pre-extracted method and URI (avoids redundant C→Jul
 """
 function adapt_request(msg::MgHttpMessage, method::Symbol, uri::String;
                        remote_addr::Union{Nothing,String}=nothing)::Request
-    headers = parse_headers(msg)
+    headers = _adapted_headers(msg)
     body = body_of(msg)
-    path = String(stripquery(uri))
+    path = Kernel._path_of(uri)
     return Request(method, uri, path, nothing, to_string(msg.query),
                    headers, body, nothing, nothing, remote_addr)
+end
+
+# --- Request header normalization (RFC 9110 §5.3) / absolute-form Host ---
+
+@inline function _adapted_headers(msg::MgHttpMessage)::Headers
+    headers = Kernel._combine_request_headers(parse_headers(msg))
+    authority = _absolute_authority(msg)
+    return authority === nothing ? headers : _with_host(headers, authority)
+end
+
+@inline function _prefix_ci(buf::Ptr{UInt8}, len::Int, prefix::String)::Bool
+    ncodeunits(prefix) <= len || return false
+    @inbounds for k in 1:ncodeunits(prefix)
+        b = unsafe_load(buf, k)
+        l = (UInt8('A') <= b <= UInt8('Z')) ? b + UInt8(0x20) : b
+        l == codeunit(prefix, k) || return false
+    end
+    return true
+end
+
+# RFC 9112 §3.2.2: absolute-form target authority (http/https URI).
+@inline function _absolute_authority(msg::MgHttpMessage)::Union{Nothing,String}
+    u = msg.uri
+    len = Int(u.len)
+    (u.buf == C_NULL || len < 8) && return nothing
+    buf = u.buf
+    off = _prefix_ci(buf, len, "http://") ? 8 :
+          _prefix_ci(buf, len, "https://") ? 9 : 0
+    off == 0 && return nothing
+    i = off
+    while i <= len
+        b = unsafe_load(buf, i)
+        (b == UInt8('/') || b == UInt8('?')) && break
+        i += 1
+    end
+    i > off || return nothing
+    return unsafe_string(buf + off - 1, i - off)
+end
+
+function _with_host(headers::Headers, authority::String)::Headers
+    out = Pair{String,String}[]
+    sizehint!(out, length(headers.data) + 1)
+    replaced = false
+    for p in headers.data
+        if Kernel._key_eq(p.first, "host")
+            if !replaced
+                push!(out, "host" => authority)
+                replaced = true
+            end
+        else
+            push!(out, p)
+        end
+    end
+    replaced || push!(out, "host" => authority)
+    return Headers(out)
 end
 
 # --- Request body extraction ---
@@ -85,7 +140,8 @@ const _METHODS = (("GET", :get), ("POST", :post), ("PUT", :put),
     parse_method(str::MgStr) → Symbol
 
 Convert the C method string to a lowercase `Symbol`; unknown methods return
-`:unknown`, which the router rejects with a 405/RouteError.
+`:unknown`, which dispatch answers with `405` (served path, with the `Allow`
+set) or `404` (unserved path) — never an error status.
 """
 @inline function parse_method(str::MgStr)::Symbol
     len = Int(str.len)
@@ -103,15 +159,20 @@ end
 Extract and normalize headers from C struct. Names are lowercased in a single pass.
 """
 function parse_headers(msg::MgHttpMessage)::Headers
-    pairs = Pair{String,String}[]
-    sizehint!(pairs, 12)
+    # Count first so the vector is allocated exactly (requests typically carry
+    # 2–6 headers; the old sizehint(12) over-allocated every request).
+    n = 0
     for h in msg.headers
-        h.name.buf == C_NULL && break
-        h.name.len == 0 && break
+        (h.name.buf == C_NULL || h.name.len == 0) && break
+        (h.val.buf != C_NULL && h.val.len > 0) && (n += 1)
+    end
+    pairs = Vector{Pair{String,String}}(undef, n)
+    i = 0
+    for h in msg.headers
+        (h.name.buf == C_NULL || h.name.len == 0) && break
         if h.val.buf != C_NULL && h.val.len > 0
-            name = lowercase_string(h.name)
-            value = to_string(h.val)
-            push!(pairs, name => value)
+            i += 1
+            @inbounds pairs[i] = lowercase_string(h.name) => to_string(h.val)
         end
     end
     return Headers(pairs)

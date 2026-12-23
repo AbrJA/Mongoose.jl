@@ -55,7 +55,7 @@ end
     exec2 = AsyncExecutor(1, 1)
     start!(exec2, nothing)
     for i in 1:6
-        submit!(exec2, () -> Mongoose.Kernel.Tagged{Union{Response,StreamResponse,Message}}(i, Message("x")))
+        submit!(exec2, () -> Mongoose.Kernel.Tagged{Mongoose.Kernel.ReplyPayload}(i, Message("x")))
     end
     ok = timedwait(10.0; pollint=0.05) do
         stop!(exec2; timeout=2.0)
@@ -66,9 +66,25 @@ end
 
 @testset "AsyncExecutor reply offer is non-blocking" begin
     exec = AsyncExecutor(1, 1)                      # no workers: fully deterministic
-    tagged = Mongoose.Kernel.Tagged{Union{Response,StreamResponse,Message}}(1, Message("x"))
+    tagged = Mongoose.Kernel.Tagged{Mongoose.Kernel.ReplyPayload}(1, Message("x"))
     @test Mongoose._offer_reply!(exec, tagged) === true
     @test Mongoose._offer_reply!(exec, tagged) === false   # full → caller drops
     @test take!(exec.replies) === tagged
     @test Mongoose._offer_reply!(exec, tagged) === true
+end
+
+@testset "worker supervisor respawns dead workers; submit! rejects when stopped" begin
+    exec = AsyncExecutor(2, 4)
+    Mongoose.init_executor!(exec)
+    Mongoose.start!(exec, nothing)
+    t1 = exec.worker_tasks[1]
+    Base.schedule(t1, InterruptException(); error=true)
+    wait_until(timeout=3.0) do
+        istaskdone(t1)
+    end
+    Mongoose.supervise_workers!(exec)
+    @test exec.worker_tasks[1] !== t1
+    @test !istaskdone(exec.worker_tasks[1])
+    Mongoose.stop!(exec)
+    @test submit!(exec, () -> nothing) == false
 end

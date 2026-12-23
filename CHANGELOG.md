@@ -10,208 +10,225 @@ All notable changes to Mongoose.jl are documented here. The format is based on
 > gates: main suite, wire-level acceptance suite, Aqua + JET baseline, and a
 > green docs build.
 
-## [Unreleased]
-
-### Fixed
-- **WebSocket protocol violations now close with the right code** (mongoose's
-  parser tolerates them): RSV bits and fragmented/oversized control frames →
-  `1002`, invalid UTF-8 text → `1007`, messages over `ws_max_frame_bytes` →
-  `1009`. (Mongoose may auto-pong a bad PING before the Close; the client sees
-  Close then FIN.)
-- **Request smuggling**: a message carrying both `Content-Length` and
-  `Transfer-Encoding` was parsed with TE semantics, leaving a smuggled request
-  queued behind it. It is now rejected with `400` + `Connection: close`
-  (RFC 9112 §6.1).
-- **Log-injection hardening**: the plain-text access logger replaced control
-  bytes in the request target (a hostile URI could forge log lines or inject
-  terminal escapes); structured mode already escaped them.
-- **ABI sanity check**: on the first request the server verifies the pinned
-  Mongoose struct offsets against the running build (accepted flag, header
-  length, address family byte) and logs a loud error once instead of silently
-  mis-reading connection state on an unsupported platform.
-- **WebSocket pushes are bounded and non-blocking**: a slow reader used to grow
-  the connection's send buffer without bound (measured: 20 MB buffered for
-  20 MB of pushes) and `broadcastws` stalled on the bounded reply queue
-  (measured: 5.7 s for 20k frames). Pushes now respect `send_buffer_bytes`
-  (formerly `stream_buffer_bytes`, now covering streams **and** WS) and are
-  dropped with a `mongoose_ws_frames_dropped` gauge when the queue is full or
-  the cap is reached (measured: 0.02 s, buffer pinned at the cap).
-- **Producer-side channel checks**: `_offer_reply!`/the example EventBus used
-  `isready` (a *consumer* predicate) to test put-ability, silently dropping
-  every queued reply/event. Both now compare `Base.n_avail` to capacity.
-- **Static file serving no longer exposes dotfiles** (`.env`, `.git`, …);
-  `.well-known` stays allowed (ACME/`security.txt`). Path checks now decode
-  percent-escapes first, so encoded traversal and encoded dotfiles are
-  blocked too. (Symlinks inside a mount are still followed by the OS — do
-  not place links that escape the root.)
-- **IPv6 binds actually work**: `host="::1"` (or `"::"` for dual-stack) was
-  passed unbracketed into the listen URL, so the C parser bound nowhere
-  useful. URLs are now `[::1]:port`; HTTP.jl and dual-stack verified.
-- **Metrics count handler exceptions**: 500s (and `HTTPError` statuses) were
-  invisible to `http_requests_total`/the histogram because the exception
-  bypassed the response path. Exceptions are now recorded as
-  `errorstatus(e)` or 500.
-- **Streaming responses apply backpressure**: at most `stream_buffer_bytes`
-  (default 1 MiB) of unsent data is buffered per connection. Previously a
-  slow SSE reader could grow server memory without bound and stall the event
-  loop while the producer drained into Mongoose's send buffer.
-- **Error responses are no longer mutated across requests**: the shared
-  `DEFAULT_*` error pages had `Connection`/`Retry-After` appended in place
-  (headers accumulated). Header additions are copy-on-write now.
-- **Critical — connection-close paths leaked the fd and could wedge the
-  event loop**: the max-connections refusal, the `header_timeout_ms` sweep,
-  and the WS idle close called `mg_close_conn`, which frees the connection
-  struct without closing the socket or removing it from the epoll set. Each
-  call leaked a descriptor and left a dangling epoll registration; a burst
-  (or a single slowloris) could spin/wedge the server permanently. All three
-  now use `mg_error` (mark closing; the poll loop runs the real close path)
-  or `mark_draining!` when queued output must flush first.
-- **Async `Connection: close` is honored**: Mongoose only sets `is_draining`
-  when a *synchronous* handler replies inside the callback; pool replies are
-  sent after it returns, so the header was echoed but the socket stayed open.
-  The reply path now marks the connection draining once the response is
-  queued, and the socket closes after the flush.
-- **`header_timeout_ms` no longer kills slow request bodies**: the
-  slowloris watch is cleared at `MG_EV_HTTP_HDRS` (headers complete), so a
-  legitimate upload longer than the timeout is served, while incomplete
-  headers are still reclaimed.
-- **Oversized `Content-Length` gets an early, clean 413** (before the body is
-  buffered). The reply advertises `Connection: close` and the socket closes
-  after the upload finishes, so clients mid-write see the 413 instead of a
-  reset.
-- **WebSocket control frames are answered once**: Mongoose already auto-replies
-  to PING (PONG) and CLOSE (echo + drain); the control handler was sending a
-  second reply. It now only updates keep-alive bookkeeping.
-- `MG_EV_HTTP_HDRS` was missing from the handled-event allowlist, so the
-  headers-complete event never reached the handler.
-- **Chunked requests no longer hang** (P0): the adapter re-decoded Mongoose's
-  already-decoded body through an unbound name, so every `Transfer-Encoding:
-  chunked` request died with `UndefVarError` and no response.
-- CORS only treats a real preflight (`OPTIONS` + `Origin` +
-  `Access-Control-Request-Method`) as a preflight; bare `OPTIONS` reaches the
-  route again, and `Vary: Origin` is emitted for denied origins too.
-- `Connection: close` detection is case-insensitive and token-aware (the echo
-  was missed for `Connection: Close`, wedging pooling clients).
-- `SameSite=None` is emitted; CRLF/control characters are rejected in cookie
-  fields, `setcookie`, and `redirect` locations.
-- WebSocket idle timeout compares milliseconds correctly (~1000× too late
-  before), sweeps every second, and force-closes unresponsive peers; `on_open`
-  and registration only run for a real upgrade handshake.
-- Malformed JSON → 400 and wrong `Content-Type` for `form`/`multipart` → 415
-  (previously 500).
-- `use!(paths=…)` matches whole path segments (`/api` no longer covers
-  `/apixyz`) and normalizes trailing slashes.
-- Graceful shutdown now drains active SSE streams to completion, bounds the
-  executor join, prunes tracked background tasks, and flushes final bytes.
-- WebSocket replies route by monotonic connection id, so a stale worker reply
-  cannot be delivered to a different client reusing a connection address.
-- `Logger` access-logs throwing handlers as 500 and writes each line atomically.
-
-### Changed
-- Dependencies: `JSON` 1.x (parsing still returns plain `Dict`s) and `HTTP`
-  2.x for the test client.
-- Removed dead code that reimplemented C behavior: the Julia
-  `decode_chunked` parser (mongoose already decodes chunked bodies in place;
-  the function was only exercised by its own unit tests) and the byte-level
-  read of mongoose's receive buffer. `max_header_bytes` now applies to
-  complete header blocks (431); incomplete headers are bounded by mongoose's
-  receive ceiling and reclaimed by `header_timeout_ms`.
-- **C-interop simplification (reliability first):** the framework no longer
-  writes into mongoose structs. The only struct write (`is_draining` for
-  flush-then-close) and the features that depended on it are gone:
-  * async `Connection: close` is no longer force-closed — the header is not
-    echoed and the client closes its side (sync mode still closes via
-    mongoose's own handling);
-  * early 413/431 rejection is removed — oversized bodies/headers are rejected
-    after mongoose buffers them (bounded by its 8 MiB receive ceiling);
-  * `Content-Length` + `Transfer-Encoding` now drops the connection instead of
-    sending a 400;
-  * WebSocket protocol violations and idle peers drop the connection instead
-    of delivering a Close frame.
-  Everything else uses the public C API; the remaining pinned offsets are
-  read-only (peer address, send/recv lengths) and ABI-checked at first request.
-- `request_timeout_ms` now bounds the **client's** wait only: timed-out
-  handlers cannot be killed (Julia tasks are cooperative), so they are
-  abandoned and tracked. `max_bg_tasks` (default auto: 4×workers) caps the
-  runaways; once reached, new timed requests are shed with `503` +
-  `Retry-After` instead of exhausting the thread pool. The
-  `mongoose_bg_tasks` gauge exposes the current count. Handlers should be
-  self-bounding (DB/HTTP client timeouts) for real resource limits.
-- `send_buffer_bytes` (default 1 MiB, 0 = unlimited; renamed from
-  `stream_buffer_bytes`) caps unsent data per connection for **streams and
-  WebSocket pushes**; queue-full and shed `503`s carry `Retry-After: 1`.
-- New hardening knobs: `body_timeout_ms` (0 = disabled) bounds how long a
-  client may take to deliver a request body, and `max_header_bytes`
-  (default **64 KiB**, 0 = unlimited) caps request headers — oversized
-  complete headers get a clean 431, incomplete ones are dropped before more
-  is buffered. The 64 KiB default is stricter than before (the old bound was
-  Mongoose's 8 MiB receive ceiling).
-- Public-name standardization: `ws_send_all` → `broadcastws`,
-  `with_services` → `withservices`, `invoke_endpoint` → `invokeendpoint`,
-  `endpoint_middleware` → `endpointmiddleware` (no underscores anywhere on
-  the public surface); `WsConn`/`WsEndpoint` → `WSConn`/`WSEndpoint` (acronym
-  casing); `PrometheusMetrics`/`SecurityHeaders` → `Metrics`/`Security` so
-  every middleware builder is the lowercase name of its type.
-- Naming/ergonomics normalization (0.4 window): unit-suffixed kwargs
-  (`*_ms`/`*_seconds`/`*_bytes`), `cors(allow_methods=, allow_headers=,
-  max_age_seconds=)`, `security()` disabled with `nothing`, app-first
-  registration, `serve!(app, dir; uri_prefix=)`, `ws!(app, path, handler)`,
-  `validate(req, T; on_error=)`, `parsejson`, `MethodMismatch`,
-  `getwsendpoint`, `setcookie`, `FakeTransport`, `mergeheaders`/`asheaders`/
-  `asstrings`/`asmiddlewares`, App-level router introspection (`freeze!(app)` …).
-- Naming pass 2 (0.4 window): parsers unified as `parse*` — `parseform`,
-  `parsemultipart`, `parsecookies`, and `querydict` folded into
-  `parsequery(req)`; `terminalfor` → `getterminal`, `endpointmiddleware` →
-  `scopedmiddleware`; transport capability traits `supportsws`/`supportstls`/
-  `supportsstream` → `canws`/`cantls`/`canstream` (routers keep
-  `haswsroutes`).
-- Header/path/middleware/origin inputs accept `Headers`, tuples, single
-  strings, and vectors uniformly.
-- `stop!(AsyncExecutor; timeout)` is bounded and drains replies while joining.
+## [0.5.0] - 2026-12-21
 
 ### Added
-- Base integrations: `isempty(::Router)` / `isempty(::App)`,
-  `keys`/`values`/`pairs` on `Headers` (ordered, duplicates preserved), and
-  terse one-line `show` for `Request`, `Response`, and `StreamResponse`.
-- `FakeExecutor` and `run!` are now exported from the facade (previously
-  `Mongoose.Kernel`-only), matching `FakeTransport` as the testing doubles
-  for the two extension seams.
-- Complete `HTTPError` alias coverage for 400–511 (incl. `ProxyAuthRequiredError`,
-  `MisdirectedRequestError`, `RequestHeaderFieldsTooLargeError`,
-  `HTTPVersionNotSupportedError`, `VariantAlsoNegotiatesError`,
-  `InsufficientStorageError`, `LoopDetectedError`, `NotExtendedError`,
-  `NetworkAuthRequiredError`) plus `statusreason` for the full range.
-- `BadGatewayError`, `ServiceUnavailableError`, `GatewayTimeoutError`.
+- **Strict multipart parser + `parsemultipart_parts(req)`** — byte-exact,
+  RFC 2046/7578-compliant `multipart/form-data` parsing: validates boundary
+  syntax (including quoted and invalid-character rejection), delimiter framing
+  and closing boundary, binary file data (no whitespace/CRLF stripping),
+  `Content-Disposition: form-data` with `name`, and ignores unselected
+  `filename=""` inputs. The new ordered API preserves duplicate field names
+  and part order; `parsemultipart(req)` remains a `Dict` wrapper. Missing or
+  unsupported media types throw `415` before parsing; missing/invalid boundary
+  and malformed bodies throw `400`.
+- **Ordered WebSocket dispatch (default)** — messages from one connection run
+  sequentially in arrival order (`ws_ordered=true`, one in-flight handler per
+  connection; queued frames bounded by `queue_size`, drops counted in
+  `ws_dropped`). `App(N; ws_ordered=false)` restores concurrent pool dispatch.
+- **Auto-HEAD** — GET routes answer HEAD through a two-pass dispatch (explicit
+  `head!` routes win), with the body suppressed on the wire (streams map to an
+  empty buffered response) and HEAD listed in `Allow` whenever GET exists.
+- **`Expect: 100-continue`** — the HDRS stage emits `100 Continue` when a body
+  is expected (RFC 9110 §10.1.1); unknown expectations are ignored.
+- **`StaticRouter` + `@routes`** — compile-time typed route table: fixed paths,
+  typed params (`:id::Int`), wildcards, and route-scoped middleware, all as type
+  parameters. Dispatch is fully static, with no per-request route lookup or
+  dynamic terminal; the trim-safe routing profile.
+- `@routes` groups: `group("prefix"; middleware=…) do … end` is expanded at
+  compile time (paths prefixed, middleware tuples concatenated), so grouped
+  routes stay fully static.
+- `@routes` WebSocket endpoints: `ws("path", handler; on_open=, on_close=,
+  allowed_origins=)` declares typed WS routes; upgrade, message, and close
+  dispatch resolve the concrete handlers (trim-safe, sync mode).
+- `App()` sync, `App(N)` async (N-worker pool), `App(executor=…)` explicit
+  injection: the executor is a first-class argument, so every construction
+  infers one concrete `App` type without relying on constant propagation.
+  `AsyncExecutor(n)` gets a one-arg convenience constructor.
+- `health(; health_path=, ready_path=, live_path=)` custom probe paths;
+  `nothing` disables an endpoint (e.g. a single `/health`).
+- `App` is immutable and typed: `use(app, mw; paths)` and `provide(app, (name = value,))`
+  return a rebuilt `App`; middleware and DI services live in the context type.
+- `route!(server, method, path) do req … end` and `ws!(server, path) do msg … end`
+  do-block forms (a do-block passes the handler first, so the argument order
+  mirrors the positional `route!(server, method, path, handler)`).
+- **`WSClient`** — the per-connection handle passed to WebSocket callbacks:
+  `id`, `uri`, the handshake `request` (DI services, headers, `remote_addr`),
+  and a per-connection `state::Dict{Symbol,Any}` created in `on_open` and
+  released with the connection. `sendws(server, client, data)` pushes to one
+  client (async: reply-queue safe from any task; sync: from a handler).
+- **Parametric WebSocket routes** — `ws!(app, "/rooms/:id::Int", …)` (and
+  `ws("/rooms/:id::Int", …)` in `@routes`) capture typed path parameters,
+  delivered as `client.params` (a `NamedTuple`) to `on_open`/`on_message`/
+  `on_close`; `*rest` wildcards capture the remainder. A failed typed capture
+  means "no WS match" and the request falls through to the HTTP pipeline. The
+  `matchws(router, uri) → (endpoint, params)` protocol hook defaults to the
+  exact `getwsendpoint` result, so custom routers keep working unchanged.
+
+### Fixed
+- **Response status validation (RFC 9110 §15)** — `Response` rejects status
+  codes outside `100..599` with `ArgumentError` (all constructors, including
+  transport rebuilds), preventing invalid 3-digit status lines.
+- **Strict IPv6/IP-literal authority validation (RFC 4291/3986)** — literal
+  IPv6 validation now checks group counts, single `::` compression, 1–4 hex
+  digits, optional IPv4 tail, zone IDs and IPvFuture (no relaxed parser);
+  malformed literals in `Host`/absolute-form targets answer `400`.
+- **HTTP/1.0 streaming (RFC 9112 §6.1)** — streams toward HTTP/1.0 requests
+  are close-delimited raw bytes with `Connection: close` and no
+  `Transfer-Encoding: chunked`; HTTP/1.1 streams keep chunked framing. The
+  protocol is tracked per connection and cleaned on close.
+- **RFC response/version/request-header conformance** — `204 No Content` and
+  `304 Not Modified` bodies are stripped at the transport (RFC 9110 §15.4.5/
+  §15.5.5); ETag `304` responses preserve the validator/cache headers a 200
+  would carry (`Cache-Control`, `Content-Location`, `Date`, `Expires`,
+  `Vary` plus `ETag`, RFC 9110 §15.4.5) without copying
+  `Content-Type`/`Content-Encoding`/`Content-Length`; unsupported HTTP
+  versions (e.g. `HTTP/2.0`, `HTTP/9.9`, `HTTP/1.2`) answer `505 HTTP Version
+  Not Supported` (RFC 9112 §2.3).
+- **Strict Host/authority validation (RFC 3986 / RFC 9110 §7.2)** — Host and
+  absolute-form targets validate reg-name/IP-literal/IPvFuture plus numeric
+  port (rejecting `/ ? # @`, invalid ports and malformed brackets); an
+  absolute-form target authority replaces the client `Host` in the Request
+  (RFC 9112 §3.2.2); malformed target authorities answer `400`.
+- **Repeated request field lines combine (RFC 9110 §5.3)** — duplicate request
+  headers are merged with `", "` (`Cookie` with `"; "`; `Set-Cookie` stays
+  separate) before handlers/middleware see them; no allocation when unique.
+- **`Accept-Encoding` negotiation (`compress()`)** — parses qvalues and
+  wildcards (`gzip;q=0`/`0.000` unacceptable, most-specific `*` vs `gzip`
+  match, case-insensitive), merges `Accept-Encoding` into an existing `Vary`
+  instead of skipping `Vary`, and matches header names case-insensitively.
+- **Response header-injection guard (RFC 9110 §5.5)** — `Response` and
+  `StreamResponse` construction reject header names that are not tokens, values
+  containing CR/LF/NUL/CTLs, and transport-owned `Content-Length`/
+  `Transfer-Encoding` (`ArgumentError`); serialization drops any invalid field
+  added later via `push!` so response splitting cannot reach the wire.
+- **WebSocket handshake validation (RFC 6455 §4.2.1)** — requires
+  `Sec-WebSocket-Version: 13` (wrong version → `426` with
+  `Sec-WebSocket-Version: 13`; missing → `400`) and a valid 16-byte base64
+  `Sec-WebSocket-Key` (`400` otherwise).
+- **StaticRouter fixed-path shadowing** — a fixed path with a non-matching
+  method now shadows patterns/catch-alls (405) exactly like `Router`/compiled
+  dispatch (the fixed scan missed this case under auto-HEAD probes).
+- **Dispatch parity across `Router`, `freeze!`-compiled, and `StaticRouter`**:
+  a typed capture that fails to parse answers `400` only when the whole pattern
+  structurally matches (`/users/abraham` against `/users/:id::Int/posts` is a
+  `404`), and a `*` catch-all that owns the path answers `405` (not `400`) when
+  it does not serve the method. `hasroute(router, "*")` no longer reports the
+  catch-all as an owned path.
+- Unknown route parameter types (`/u/:id::UUID`) now throw `RouteError` at
+  registration instead of silently degrading to a `String` capture — in both
+  `route!` and `@routes`.
+- Unrecognized HTTP method tokens (`BREW`, `PROPFIND`, …) answer `501 Not
+  Implemented` (RFC 9110 §15.6.2) on all three dispatchers (a new
+  `MethodNotImplemented` `RouteResult`), independent of the path. Mixed-case
+  method `Symbol`s (`:GET`) still normalize (`:get`).
+- **Bearer invalid token → `401 Unauthorized`** with `WWW-Authenticate: Bearer`
+  (was `403`; RFC 6750 §3.1 `invalid_token` is a challenge). `BasicAuth`
+  precomputes the expected `Basic …` header at construction (no per-request
+  `base64encode`) and rejects control characters in `realm`.
+- **RFC 9110/9112 wire conformance**: HTTP/1.1 requests without exactly one
+  valid `Host` header answer `400` (and close); absolute-form request targets
+  (`GET http://host/path`) are accepted and routed on their origin-form;
+  `OPTIONS *` answers `200` with a server-wide `Allow` set; every response
+  carries a `Date` header (cached IMF-fixdate); every `401` carries a
+  `WWW-Authenticate` challenge (`ApiKey` for the API-key middleware, `Bearer`
+  default), including thrown `UnauthorizedError`s and custom 401 responses.
+
+### Performance
+- **Per-request allocation cuts** — `Response(Format, …)` / `Response(status,
+  body)` skip the temporary pair vector and extra merge when there are no
+  custom headers; `_path_of` aliases query-less URI strings instead of copying
+  the path; numeric `X-Request-Id`s are written digit-by-digit into the header
+  buffer and async replies carry `rid`/close metadata (`HTTPReply`) instead of
+  copying header vectors (also no header copy for `Connection: close` echo);
+  `parse_headers` allocates the exact header vector instead of
+  `sizehint!(12)`. Bench: frozen fixed 192→144 B, generic fixed 208→160 B,
+  frozen param 528→480 B, generic param 640→592 B, cors+etag 768→720 B,
+  scoped 192→144 B, `Request` construct 224→192 B.
+- **WebSocket hot path** — the endpoint and typed params resolved at handshake
+  are cached on the connection (`StaticRouter` stores the route index and
+  recovers concrete types through generated dispatch; dynamic routers cache
+  endpoint + params), so messages and `on_close` no longer re-run `matchws`,
+  split the URI, or decode params per frame. The ordered-dispatch pending queue
+  uses a head index with amortized compaction instead of `popfirst!` (no
+  O(n²) shifts in bursts), and the handshake reuses the pipeline request's
+  headers instead of parsing them twice.
+- **Incremental response header validation** — `mergeheaders(::Response, …)`
+  validates only the newly added pairs (O(k) instead of O(k²) across
+  middleware chains); `formatheaders` still drops invalid fields as the final
+  safety net.
+- Allocation-free ASCII case-insensitive matching: `Headers.get`/`haskey`,
+  `header()`, `Bearer` scheme checks, and `Connection: close` token parsing no
+  longer allocate `lowercase`/`split` copies (512–640 B → 0 B per lookup or
+  request). `PathFilter` precomputes its prefix joins; the single-pair
+  `mergeheaders` path is one allocation smaller.
+- The generic dispatch path resolves matches through a parametric
+  `EndpointCall` terminal with the compiled-terminal resolution split out
+  (fixed: 224 → 208 B/op; parametric: 672 → 640 B/op; frozen parametric:
+  544 → 528 B/op).
+- Added a randomized differential test suite (16 generated tables × all
+  methods × 24 probe paths) asserting identical `(status, body, Allow)` across
+  the generic, compiled, and static routers.
+
+### Changed
+- **Breaking**: `App(workers=n)` is now `App(n)`; `App(workers=0)` is `App()`
+  and `App(0)` is an error. `queue_size` stays a keyword on `App(n; …)`.
+- **Breaking**: `trap` returns the rebuilt `App` (rebind the result). Dynamic
+  error and exception handlers are stored as typed tuples, making error handling
+  statically resolvable.
+- **Breaking**: `@router` renamed to `@routes` — it declares the route table;
+  `Router()` remains the runtime-registered default.
+- **Breaking**: `onstart!`/`onstop!`/`background!` are now
+  `onstart`/`onstop`/`background` and return the rebuilt `App` (lifecycle hooks
+  are stored as typed tuples, so hook dispatch is statically resolvable).
+- Transport capability traits renamed to explicit names:
+  `supportsws`/`supportstls`/`supportsstream` (were `canws`/`cantls`/`canstream`).
+- `StreamResponse{P}` is parameterized on its producer function.
+- `StaticRoute` is no longer exported; it is constructed by `@routes`.
+- **Breaking**: WebSocket callbacks now receive the connection handle —
+  `on_message(msg, client)`, `on_open(req, client)`, `on_close(client)`.
+  Previously `on_message` had no way to identify the connection (stateful
+  handlers had to use global side tables).
+- **WebSocket handshakes now run through the middleware pipeline** (security
+  fix): global and path-scoped middleware (`bearer`, `apikey`, `ratelimit`,
+  `logger`, …) observe the upgrade request, and a short-circuiting response
+  (401/403/429) aborts the handshake. `on_open` receives the same `Request`
+  (with DI services) the middleware saw. Previously upgrades bypassed
+  middleware entirely, so `use(app, bearer(...))` did not protect WS endpoints.
+
+### Removed
+- **Breaking**: the per-method route DSL verbs — `get!`, `post!`, `put!`,
+  `patch!`, `delete!`, `options!`, `head!` — were removed. `get!`/`put!`/`delete!`
+  overloaded `Base` container semantics (`delete!(app, path, handler)`
+  *registered* a DELETE handler while reading as route removal), and the family
+  duplicated the `route!` protocol across `Router`, `App`, and `RouteGroup`.
+  Register with `route!(app, :delete, path, handler)`; `@routes` blocks keep
+  the short `get(...)`/`post(...)` names for compile-time static tables.
 
 ### Known limitations
-- **AOT/`juliac --trim` is not supported yet.** `freeze!` and the compiled
-  route table are the foundation, but a real `--trim=safe` build currently
-  fails the verifier (62 unresolved dynamic calls in startup/registration) and
-  a `--trim=unsafe` build crashes constructing a parametric route.
-- **Cookie parsing semantics**: duplicate names keep the last value, quoted
-  values keep their quotes (RFC 6265), and values are not percent-decoded.
-- **Chunk extensions and trailers are rejected**: the bundled parser closes
-  the connection on `size;ext` chunks or a trailer section (RFC 9112 allows
-  both; most clients never send them). Documented rather than worked around —
-  re-framing in Julia would defeat the in-place parser.
-- **Handler-returned 1xx statuses are sent as-is** (a 1xx is interim by
-  definition); return 2xx+ for final responses.
-- **No early request rejection**: an oversized declared body is answered with
-  413 only after it is buffered (bounded by mongoose's 8 MiB ceiling ×
-  `max_connections`). `header_timeout_ms`/`body_timeout_ms` still reclaim
-  stalled connections.
-- **Async `Connection: close` is not force-closed**: the server keeps the
-  connection; the client closes its side. Sync mode closes normally.
-- **WebSocket violations/idle close by dropping the socket** (no Close frame).
-- **TLS is 1.3-only** (Mongoose's built-in TLS in the `Mongoose_jll` build).
-  TLS 1.2 clients cannot connect; terminate at a reverse proxy or rebuild the
-  JLL with OpenSSL. Setting `TLSConfig.ca` enables mutual TLS (a client
-  certificate is then required). Stalled TLS handshakes are only reclaimed
-  when `header_timeout_ms` is set.
-- **Unmasked WebSocket client frames are tolerated**: Mongoose's frame parser
-  does not enforce RFC 6455 §5.1 client masking. Browsers always mask, and
-  there is no server-side security impact; an enforcing parser would have to
-  bypass the C layer.
+- Content-Length is always emitted by the Mongoose C `mg_http_reply` path,
+  including `204`/`304` and HEAD responses (0 instead of the GET length);
+  RFC 9110 §8.6 strictness needs a Mongoose_jll helper update.
+- Malformed framing (duplicate/invalid `Content-Length`, unknown
+  `Transfer-Encoding`) is closed by the Mongoose C parser without a 400/501
+  response. Duplicate `Connection` header lines are also dropped by the C
+  parser without a response (Julia-side repeated-field combining applies once
+  a request reaches the adapter).
+- HTTP/1.1 only; TLS 1.3 only (TLS 1.2 clients need a reverse proxy or a
+  custom JLL). With `ws_ordered=false`, WS messages from one connection may
+  run concurrently (ordering is guaranteed by the default `ws_ordered=true`).
+  WebSocket masking/fragmentation reassembly is delegated to the Mongoose C
+  parser; subprotocol selection is not implemented.
+
+### AOT
+- `juliac --trim=safe` builds working executables with the `StaticRouter`
+  profile (0 verifier errors): the full pipeline over `FakeTransport` and a
+  real server on the C transport. The AOT profile runs the event loop inline
+  (trimmed exes cannot run tasks) and is sync-only. Local reference builds
+  live under `examples/aot/` (gitignored).
+- WebSocket routes in the AOT profile support typed params, per-connection
+  state, and DI: `WSClient` carries the server's concrete request type, so
+  `service(client.request, …)` stays trim-safe.
 
 ## [0.4.0] and earlier
 

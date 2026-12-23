@@ -23,37 +23,161 @@ const _COMPRESSIBLE_TYPES = Set([
     "application/xhtml+xml", "image/svg+xml"
 ])
 
+@inline _ae_is_ows(b::UInt8)::Bool = b == UInt8(' ') || b == UInt8('\t')
+
+@inline function _ae_ci_equal(bytes::AbstractVector{UInt8}, lo::Int, hi::Int,
+                              low::String)::Bool
+    hi - lo + 1 == ncodeunits(low) || return false
+    @inbounds for k in 1:ncodeunits(low)
+        b = bytes[lo + k - 1]
+        l = (UInt8('A') <= b <= UInt8('Z')) ? b + UInt8(0x20) : b
+        l == codeunit(low, k) || return false
+    end
+    return true
+end
+
+# RFC 9110 §12.4.2 qvalue → thousandths (0..1000); invalid → 0 (unacceptable).
+function _ae_qvalue(bytes::AbstractVector{UInt8}, lo::Int, hi::Int)::Int
+    lo > hi && return 0
+    b0 = bytes[lo]
+    if b0 == UInt8('0')
+        i = lo + 1
+        i > hi && return 0
+        bytes[i] == UInt8('.') || return 0
+        i += 1
+        val = 0
+        digits = 0
+        while i <= hi
+            d = bytes[i]
+            (UInt8('0') <= d <= UInt8('9')) || return 0
+            digits += 1
+            digits > 3 && return 0
+            val = val * 10 + Int(d - UInt8('0'))
+            i += 1
+        end
+        return digits == 0 ? 0 : val * 10^(3 - digits)
+    elseif b0 == UInt8('1')
+        i = lo + 1
+        i > hi && return 1000
+        bytes[i] == UInt8('.') || return 0
+        i += 1
+        while i <= hi
+            bytes[i] == UInt8('0') || return 0
+            i += 1
+        end
+        return 1000
+    end
+    return 0
+end
+
+# RFC 9110 §12.5.3: q=0 (including 0.000) means unacceptable; the most
+# specific match wins (`*, gzip;q=0` does not compress). Case-insensitive.
+function _accepts_gzip(value::AbstractString)::Bool
+    bytes = codeunits(value)
+    n = length(bytes)
+    gzip_q = -1
+    star_q = -1
+    i = 1
+    while i <= n
+        while i <= n && (_ae_is_ows(bytes[i]) || bytes[i] == UInt8(','))
+            i += 1
+        end
+        i > n && break
+        cstart = i
+        while i <= n && bytes[i] != UInt8(';') && bytes[i] != UInt8(',')
+            i += 1
+        end
+        cend = i - 1
+        while cend >= cstart && _ae_is_ows(bytes[cend])
+            cend -= 1
+        end
+        q = 1000
+        while i <= n && bytes[i] != UInt8(',')
+            if bytes[i] == UInt8(';')
+                i += 1
+                while i <= n && _ae_is_ows(bytes[i])
+                    i += 1
+                end
+                pstart = i
+                while i <= n && bytes[i] != UInt8('=') && bytes[i] != UInt8(';') && bytes[i] != UInt8(',')
+                    i += 1
+                end
+                pend = i - 1
+                while pend >= pstart && _ae_is_ows(bytes[pend])
+                    pend -= 1
+                end
+                while i <= n && _ae_is_ows(bytes[i])
+                    i += 1
+                end
+                if i <= n && bytes[i] == UInt8('=')
+                    i += 1
+                    while i <= n && _ae_is_ows(bytes[i])
+                        i += 1
+                    end
+                    vstart = i
+                    while i <= n && bytes[i] != UInt8(';') && bytes[i] != UInt8(',')
+                        i += 1
+                    end
+                    vend = i - 1
+                    while vend >= vstart && _ae_is_ows(bytes[vend])
+                        vend -= 1
+                    end
+                    if _ae_ci_equal(bytes, pstart, pend, "q")
+                        q = _ae_qvalue(bytes, vstart, vend)
+                    end
+                end
+            else
+                i += 1
+            end
+        end
+        if _ae_ci_equal(bytes, cstart, cend, "gzip")
+            gzip_q = q
+        elseif _ae_ci_equal(bytes, cstart, cend, "*")
+            star_q = q
+        end
+    end
+    eff = gzip_q >= 0 ? gzip_q : (star_q >= 0 ? star_q : 0)
+    return eff > 0
+end
+
+function _ensure_vary_accept_encoding(response::Response)::Response
+    h = copy(response.headers)
+    vary_idx = 0
+    for i in eachindex(h.data)
+        if _key_eq(h.data[i].first, "vary")
+            _has_token(h.data[i].second, "accept-encoding") && return response
+            vary_idx == 0 && (vary_idx = i)
+        end
+    end
+    if vary_idx == 0
+        return mergeheaders(response, ["Vary" => "Accept-Encoding"])
+    end
+    old = h.data[vary_idx]
+    h.data[vary_idx] = old.first =>
+        (isempty(old.second) ? "Accept-Encoding" : old.second * ", Accept-Encoding")
+    return _unchecked_response(response.status, h, response.body)
+end
+
 function (mw::Compress)(request::Request, next::Function)
     response = next()
     response isa Response || return response
 
-    ct = ""
-    for (k, v) in response.headers
-        if k == "Content-Type" || k == "content-type"
-            ct = v
-            break
-        end
-    end
+    ct = get(response.headers, "content-type", "")
     compressible = _is_compressible(ct)
-
-    already_encoded = any(h -> h.first == "Content-Encoding" || h.first == "content-encoding",
-                          response.headers)
+    already_encoded = haskey(response.headers, "content-encoding")
 
     # Cache-correctness: whenever the body could have been compressed, advertise
-    # that the representation varies with Accept-Encoding.
+    # that the representation varies with Accept-Encoding (merging with any
+    # existing Vary tokens such as Origin).
     if compressible && !already_encoded
-        has_vary = any(h -> h.first == "Vary" || h.first == "vary", response.headers)
-        if !has_vary
-            response = mergeheaders(response, ["Vary" => "Accept-Encoding"])
-        end
+        response = _ensure_vary_accept_encoding(response)
     end
 
     body_data = response.body
     body_size = body_data isa String ? ncodeunits(body_data) : length(body_data)
     body_size < mw.min_size_bytes && return response
 
-    accept_enc = get(request.headers, "accept-encoding", "")
-    contains(accept_enc, "gzip") || return response
+    _accepts_gzip(get(request.headers, "accept-encoding", "")) || return response
     (compressible && !already_encoded) || return response
 
     compressed = _gzip_compress!(_compressor!(mw),
@@ -81,12 +205,11 @@ end
         while length(mw.compressors) < tid
             push!(mw.compressors, nothing)
         end
-        c = @inbounds mw.compressors[tid]
-        if !(c isa Compressor)
-            c = Compressor(UInt8(6))
-            @inbounds mw.compressors[tid] = c
-        end
-        return c::Compressor
+        existing = @inbounds mw.compressors[tid]
+        existing isa Compressor && return existing
+        created = Compressor(UInt8(6))
+        @inbounds mw.compressors[tid] = created
+        return created
     end
 end
 
@@ -130,8 +253,8 @@ when the client sends `Accept-Encoding: gzip`.
 
 # Example
 ```julia
-use!(app, compress())
-use!(app, compress(min_size_bytes=256))  # More aggressive compression
+app = use(app, compress())
+app = use(app, compress(min_size_bytes=256))  # More aggressive compression
 ```
 """
 compress(; min_size_bytes::Int=1024) = Compress(min_size_bytes)

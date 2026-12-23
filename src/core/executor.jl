@@ -24,12 +24,47 @@
 """
 abstract type AbstractExecutor end
 
+# --- Reply payloads (the executor's reply-queue contract) ---
+
+"""
+    StreamStart — a prepared streamed reply.
+
+    Holds the headers to send plus the bounded chunk channel whose producer
+    task is already running. It is concrete (no producer type parameter), so a
+    worker can prepare a `StreamResponse{P}` and ship it through the reply
+    queue without erasing `P` at the poll-thread boundary.
+"""
+struct StreamStart
+    chan::Channel{Union{Vector{UInt8},Nothing}}
+    status::Int
+    content_type::String
+    headers::Headers
+end
+
+"""
+    HTTPReply — buffered HTTP response plus transport metadata.
+
+    Carries the request id (sanitized client string or internal sequence
+    number, formatted directly into the header block) and whether the
+    connection must close after sending (explicit response `Connection: close`
+    or the echoed request close). Avoids copying the response header vector in
+    async jobs just to append transport-owned headers.
+"""
+struct HTTPReply
+    response::Response
+    rid::Union{String,UInt64}
+    close::Bool
+end
+
+"""Payloads that can travel through an executor's reply queue."""
+const ReplyPayload = Union{Message,WSOrderedReply,Response,StreamStart,HTTPReply}
+
 # --- Reference implementation: inline execution ---
 
 """
     SyncExecutor — runs every job inline on the calling thread.
 
-    This is the transport-agnostic equivalent of `workers=0` sync mode.
+    This is the transport-agnostic equivalent of `App()` sync mode.
 """
 struct SyncExecutor <: AbstractExecutor end
 

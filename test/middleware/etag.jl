@@ -1,15 +1,15 @@
 @testset "ETag + conditional requests" begin
     app = App()
-    get!(app, "/res") do req
+    route!(app, :get, "/res") do req
         json((id=1, name="Alice"))
     end
     route!(app, :post, "/res", req -> json((id=1, name="Alice")))
-    get!(app, "/empty") do req; Response(204, Pair{String,String}[], "") end
-    get!(app, "/raw") do req; "plain" end
-    get!(app, "/pre") do req
+    route!(app, :get, "/empty") do req; Response(204, Pair{String,String}[], "") end
+    route!(app, :get, "/raw") do req; "plain" end
+    route!(app, :get, "/pre") do req
         Response(200, ["etag" => "\"custom\""], "x")
     end
-    use!(app, etag())
+    app = use(app, etag())
     client = Mongoose.FakeTransport(app)
 
     @testset "ETag generation" begin
@@ -74,18 +74,18 @@ end
 
 @testset "ETag on the wire (live server)" begin
     s = App()
-    get!(s, "/data") do req
+    route!(s, :get, "/data") do req
         text("etag me")
     end
-    get!(s, "/get-only") do req
-        text("no head here")
+    route!(s, :get, "/get-only") do req
+        text("auto head here")
     end
-    # HEAD must be registered explicitly (no auto-HEAD fallback); mirroring
-    # the GET body means it validates the same representation.
-    head!(s, "/data") do req
+    # Explicit head! route (overrides auto-HEAD); mirroring the GET body
+    # validates the same representation.
+    route!(s, :head, "/data") do req
         text("etag me")
     end
-    use!(s, etag())
+    s = use(s, etag())
     with_server(s) do port
         r = HTTP.get("http://127.0.0.1:$port/data"; status_exception=false)
         @test r.status == 200
@@ -106,24 +106,26 @@ end
         @test HTTP.header(r3, "ETag") == tag
         @test HTTP.header(r3, "Content-Length") == "0"
 
-        # A GET-only route answers 405 on HEAD, with Allow naming GET only.
+        # Auto-HEAD: a GET-only route serves HEAD through the GET handler with
+        # the same ETag and an empty body.
+        g4 = HTTP.get("http://127.0.0.1:$port/get-only"; status_exception=false)
         r4 = HTTP.head("http://127.0.0.1:$port/get-only"; status_exception=false)
-        @test r4.status == 405
-        @test occursin("GET", HTTP.header(r4, "Allow"))
-        @test !occursin("HEAD", HTTP.header(r4, "Allow"))
+        @test r4.status == 200
+        @test isempty(r4.body)
+        @test HTTP.header(r4, "ETag") == HTTP.header(g4, "ETag")
     end
 end
 
 @testset "HEAD through compress + etag (live; explicit head! route)" begin
     s = App()
-    get!(s, "/payload") do req
+    route!(s, :get, "/payload") do req
         text(repeat("All partial functions are structured transformations. ", 20))
     end
-    head!(s, "/payload") do req
+    route!(s, :head, "/payload") do req
         text(repeat("All partial functions are structured transformations. ", 20))
     end
-    use!(s, etag())          # registered outside compress: hashes wire bytes
-    use!(s, compress(min_size_bytes=64))
+    s = use(s, etag())          # registered outside compress: hashes wire bytes
+    s = use(s, compress(min_size_bytes=64))
     with_server(s) do port
         # Fresh connection per probe (HTTP.jl gzip pooling wedges otherwise).
         g = HTTP.get("http://127.0.0.1:$port/payload"; status_exception=false,
@@ -141,4 +143,36 @@ end
         @test HTTP.header(h, "Content-Encoding") == "gzip"
         @test HTTP.header(h, "ETag") == HTTP.header(g, "ETag")
     end
+end
+
+@testset "ETag: 304 preserves RFC 9110 §15.4.5 headers" begin
+    app = App()
+    route!(app, :get, "/cached") do req
+        Response(200, [
+            "Cache-Control" => "max-age=60",
+            "Content-Location" => "/cached",
+            "Date" => "Tue, 21 Dec 2026 00:00:00 GMT",
+            "Expires" => "Wed, 21 Oct 2026 07:28:00 GMT",
+            "Vary" => "Accept-Encoding",
+            "Content-Type" => "text/plain",
+            "Content-Encoding" => "identity",
+            "X-Other" => "drop-me",
+        ], "cached body")
+    end
+    app = use(app, etag())
+    client = Mongoose.FakeTransport(app)
+    r1 = client(:get, "/cached")
+    tag = get(r1.headers, "etag", "")
+    @test !isempty(tag)
+    r = client(:get, "/cached"; headers=["If-None-Match" => tag])
+    @test r.status == 304
+    @test isempty(r.body)
+    @test get(r.headers, "etag", "") == tag
+    for h in ("Cache-Control", "Content-Location", "Date", "Expires", "Vary")
+        @test get(r.headers, h, "") == get(r1.headers, h, "")
+    end
+    @test !haskey(r.headers, "content-type")
+    @test !haskey(r.headers, "content-encoding")
+    @test !haskey(r.headers, "content-length")
+    @test !haskey(r.headers, "x-other")
 end

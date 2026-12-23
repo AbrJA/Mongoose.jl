@@ -3,7 +3,7 @@ mutable struct AsyncExecutor <: AbstractExecutor
     queue_size::Int
     worker_tasks::Vector{Task}
     calls::Channel{Function}
-    replies::Channel{Kernel.Tagged{Union{Response,StreamResponse,Message}}}
+    replies::Channel{Kernel.Tagged{Kernel.ReplyPayload}}
     inflight::Threads.Atomic{Int}
     stopping::Threads.Atomic{Bool}
 end
@@ -26,9 +26,12 @@ end
 function AsyncExecutor(workers::Int, queue_size::Int)
     return AsyncExecutor(workers, queue_size, Task[],
         Channel{Function}(queue_size),
-        Channel{Kernel.Tagged{Union{Response,StreamResponse,Message}}}(queue_size),
+        Channel{Kernel.Tagged{Kernel.ReplyPayload}}(queue_size),
         Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false))
 end
+
+AsyncExecutor(workers::Integer; queue_size::Integer=1024) =
+    AsyncExecutor(Int(workers), Int(queue_size))
 
 Base.show(io::IO, e::AsyncExecutor) =
     print(io, "AsyncExecutor(", e.workers, " workers, queue ", e.queue_size, ")")
@@ -37,7 +40,7 @@ Base.show(io::IO, e::AsyncExecutor) =
 
 function init_executor!(exec::AsyncExecutor)
     exec.calls = Channel{Function}(exec.queue_size)
-    exec.replies = Channel{Kernel.Tagged{Union{Response,StreamResponse,Message}}}(exec.queue_size)
+    exec.replies = Channel{Kernel.Tagged{Kernel.ReplyPayload}}(exec.queue_size)
     exec.stopping[] = false
     empty!(exec.worker_tasks)
     return exec
@@ -148,10 +151,12 @@ function init_server!(app::App)
     empty!(app.runtime.streams)
     empty!(app.runtime.ws_clients)
     empty!(app.runtime.ws_gen_ids)
+    empty!(app.runtime.ws_pending)
     empty!(app.runtime.conn_times)
     empty!(app.runtime.awaiting_headers)
     empty!(app.runtime.awaiting_body)
     empty!(app.runtime.conn_addr)
+    empty!(app.runtime.conn_http10)
 end
 
 # Executor-specific barriers: `App{R,E}` carries the concrete executor, so
@@ -183,32 +188,54 @@ _dispatch_replies!(::SyncExecutor, app::App)::Bool = false
     return true
 end
 
+# Send one WS frame on the poll thread; false when dropped (slow reader) or failed.
+function _send_ws_message!(app::App, conn::MgConnection, payload::Message)::Bool
+    cap = app.config.send_buffer_bytes
+    if cap > 0 && _send_buffered(conn) >= cap
+        # Slow reader: drop the frame (observable via mongoose_ws_frames_dropped).
+        Threads.atomic_add!(app.runtime.ws_dropped, UInt64(1))
+        return false
+    end
+    try
+        send_ws_frame!(conn, payload)
+        return true
+    catch e
+        @log_error "WebSocket send error" e catch_backtrace()
+        return false
+    end
+end
+
 function _dispatch_replies!(exec::AsyncExecutor, app::App)::Bool
     did_ws = false
     while isopen(exec.replies) && isready(exec.replies)
         reply = try take!(exec.replies) catch e; e isa InvalidStateException && break; rethrow(e) end
         conn = get(app.runtime.connections, reply.id, nothing)
-        conn === nothing && continue
+        if conn === nothing
+            # Connection gone: release ordered state should it still exist.
+            reply.payload isa Kernel.WSOrderedReply && _ws_finish_message!(app, reply.id)
+            continue
+        end
         if reply.payload isa Response
             send_http_response!(conn, reply.payload)
             _response_wants_close(reply.payload) && mgjl_conn_close_after_send(conn)
             delete!(app.runtime.connections, reply.id)
-        elseif reply.payload isa StreamResponse
-            try send_stream_response!(app, conn, reply.payload) catch e; @log_error "Stream error" e catch_backtrace() end
+        elseif reply.payload isa Kernel.HTTPReply
+            hp = reply.payload
+            send_http_response!(conn, hp.response, hp.rid, hp.close)
+            hp.close && mgjl_conn_close_after_send(conn)
             delete!(app.runtime.connections, reply.id)
-        else  # Message (WebSocket)
-            cap = app.config.send_buffer_bytes
-            if cap > 0 && _send_buffered(conn) >= cap
-                # Slow reader: drop the frame (observable via mongoose_ws_frames_dropped).
-                Threads.atomic_add!(app.runtime.ws_dropped, UInt64(1))
-            else
-                try
-                    send_ws_frame!(conn, reply.payload)
-                    did_ws = true
-                catch e
-                    @log_error "WebSocket send error" e catch_backtrace()
-                end
+        elseif reply.payload isa Kernel.StreamStart
+            try send_stream_start!(app, conn, reply.payload) catch e; @log_error "Stream error" e catch_backtrace() end
+            delete!(app.runtime.connections, reply.id)
+        elseif reply.payload isa Kernel.WSOrderedReply
+            msg = reply.payload.reply
+            if msg !== nothing
+                _send_ws_message!(app, conn, msg) && (did_ws = true)
             end
+            # Reply is on the wire before the next queued message is released.
+            _ws_finish_message!(app, reply.id)
+        else  # Message (WebSocket, unordered dispatch)
+            _send_ws_message!(app, conn, reply.payload) && (did_ws = true)
         end
     end
     return did_ws

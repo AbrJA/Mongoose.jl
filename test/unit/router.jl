@@ -92,15 +92,15 @@ end
 
 @testset "Router freeze! (closed route table / trim profile)" begin
     r = Router()
-    get!(r, "/a", req -> text("a"))
+    route!(r, :get, "/a", req -> text("a"))
 
     freeze!(r)
     @test isfrozen(r) == true
 
     # Registration is closed; dispatch still works.
     @test_throws RouteError route!(r, :get, "/b", req -> text("b"))
-    @test_throws RouteError get!(r, "/b", req -> text("b"))
-    @test_throws RouteError ws!(r, "/ws"; on_message=req -> nothing)
+    @test_throws RouteError route!(r, :get, "/b", req -> text("b"))
+    @test_throws RouteError ws!(r, "/ws"; on_message = (req, client) -> nothing)
     @test Mongoose.matchroute(r, :get, "/a") isa Mongoose.Matched
 
     # A frozen router keeps working through the full pipeline.
@@ -128,4 +128,23 @@ end
     r = Router()
     route!(r, :get, "/typed", f)
     @test Mongoose.gethandler(r.fixed["/typed"].handlers, :get) === f
+end
+
+@testset "method-map guards" begin
+    @test_throws RouteError Mongoose.Kernel.getendpoint(Mongoose.Kernel.MethodMap(), :brew)
+    @test_throws RouteError Mongoose.Kernel._method_bit(:brew)
+end
+
+@testset "re-registering a parametric WS route replaces it" begin
+    r = Router()
+    seen = Ref("")
+    ws!(r, "/u/:id", (msg, client) -> (seen[] = "first"; nothing))
+    ws!(r, "/u/:id", (msg, client) -> (seen[] = "second"; nothing))
+    @test length(r.ws_param_routes) == 1
+    matched = Mongoose.Kernel.matchws(r, "/u/7")
+    @test matched !== nothing
+    ep, params = matched
+    @test params.id == "7"
+    ep.on_message(Message("x"), nothing)
+    @test seen[] == "second"
 end

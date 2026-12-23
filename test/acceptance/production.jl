@@ -35,10 +35,10 @@ const CLOSE = ["Connection" => "close"]
             @test r.status == 200
             @test JSON.parse(String(r.body))["id"] == 42
 
-            # Typed param mismatch → custom 404 page, not 500.
+            # Typed param mismatch → custom 400 page, not 500.
             r = HTTP.get("$base/api/users/abc"; status_exception=false, headers=AUTH, read_idle_timeout=10)
-            @test r.status == 404
-            @test contains(String(r.body), "Not found")
+            @test r.status == 400
+            @test contains(String(r.body), "Bad request")
 
             r = HTTP.post("$base/api/users"; status_exception=false, headers=AUTH,
                 body=JSON.json(Dict("name" => "Carol")))
@@ -118,7 +118,7 @@ const CLOSE = ["Connection" => "close"]
             @test ncodeunits(expected) > 1024
 
             meta = HTTP.get("$base/api/meta"; status_exception=false, headers=AUTH, read_idle_timeout=10)
-            @test JSON.parse(String(meta.body))["version"] == "0.4.0-acceptance"
+            @test JSON.parse(String(meta.body))["version"] == "0.5.0-acceptance"
 
             gz = HTTP.get("$base/api/quote"; status_exception=false, decompress=false, read_idle_timeout=10,
                 headers=["Accept-Encoding" => "gzip", "Authorization" => "Bearer test-token",
@@ -190,7 +190,7 @@ const CLOSE = ["Connection" => "close"]
             @test r.status == 404
             @test contains(String(r.body), "everything")
 
-            # Built-in HTTPError{418}: automatic mapping, no onerror! needed.
+            # Built-in HTTPError{418}: automatic mapping, no trap needed.
             r = HTTP.get("$base/api/http-error"; status_exception=false, headers=AUTH, read_idle_timeout=10)
             @test r.status == 418
             @test String(r.body) == "short and stout"
@@ -239,12 +239,12 @@ const CLOSE = ["Connection" => "close"]
         progress("Frozen router guardrails + request id")
         @testset "HTTP semantics: 405 Allow + raw chunked" begin
             # RFC 9110 §15.5.6: 405 must carry the Allow header. (/api/quote is
-            # GET-only — with no auto-HEAD fallback, Allow names GET but not HEAD.)
+            # GET-only — auto-HEAD implies HEAD in Allow.)
             r = HTTP.request("POST", "$base/api/quote"; status_exception=false,
                 headers=AUTH, read_idle_timeout=10)
             @test r.status == 405
             allow = HTTP.header(r, "Allow")
-            @test occursin("GET", allow) && !occursin("HEAD", allow)
+            @test occursin("GET", allow) && occursin("HEAD", allow)
 
             # RFC 9112 §7.1: mongoose de-chunks in place; the adapter never
             # re-decodes. Raw-socket probes are omitted (wedging risk).
@@ -298,8 +298,8 @@ end
     write(script, """
     using Mongoose
     app = App()
-    get!(app, "/") do req; text("ok") end
-    onstop!(app) do
+    route!(app, :get, "/") do req; text("ok") end
+    app = onstop(app) do
         write($(repr(marker)), "ONSTOP-RAN")
     end
     start!(app; port=$port, blocking=true)
@@ -318,7 +318,7 @@ end
         kill(proc, 9)
         @test false
     else
-        kill(proc, 15)          # SIGTERM: Julia runs atexit → drain + onstop!
+        kill(proc, 15)          # SIGTERM: Julia runs atexit → drain + onstop
         wait(proc)
         ran = wait_until(timeout=5.0) do
             isfile(marker) && read(marker, String) == "ONSTOP-RAN"

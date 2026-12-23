@@ -89,12 +89,88 @@ Return the URI path without the query string. Zero-allocation (returns a view).
     return SubString(uri, 1, len)
 end
 
+"""
+    _path_of(uri) → String
+
+Owned path without the query string. When `uri` has no `?`, the immutable
+`String` is returned as-is (zero allocation, no copy); query-bearing strings
+copy only the path prefix.
+"""
+@inline function _path_of(uri::String)::String
+    len = ncodeunits(uri)
+    @inbounds for i in 1:len
+        if codeunit(uri, i) == UInt8('?')
+            return i == 1 ? "" : String(SubString(uri, 1, i - 1))
+        end
+    end
+    return uri
+end
+@inline _path_of(uri::AbstractString)::String = String(stripquery(uri))
+
+# --- Header validation (RFC 9110 §5.1/§5.5/§5.6.2) ---
+
+# tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
+#         "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
+@inline function _is_tchar(b::UInt8)::Bool
+    return (UInt8('0') <= b <= UInt8('9')) || (UInt8('A') <= b <= UInt8('Z')) ||
+           (UInt8('a') <= b <= UInt8('z')) ||
+           (b == UInt8('!') || b == UInt8('#') || b == UInt8('$') || b == UInt8('%') ||
+            b == UInt8('&') || b == UInt8('\'') || b == UInt8('*') || b == UInt8('+') ||
+            b == UInt8('-') || b == UInt8('.') || b == UInt8('^') || b == UInt8('_') ||
+            b == UInt8('`') || b == UInt8('|') || b == UInt8('~'))
+end
+
+# Header field-name: non-empty token.
+@inline function _valid_response_name(s::AbstractString)::Bool
+    isempty(s) && return false
+    @inbounds for i in 1:ncodeunits(s)
+        _is_tchar(codeunit(s, i)) || return false
+    end
+    return true
+end
+
+# Header field-value: HTAB is allowed; CR, LF, NUL and other CTLs / DEL are not.
+@inline function _valid_response_value(s::AbstractString)::Bool
+    @inbounds for i in 1:ncodeunits(s)
+        b = codeunit(s, i)
+        if b == 0x09
+            continue
+        elseif b < 0x20 || b == 0x7f
+            return false
+        end
+    end
+    return true
+end
+
+@inline _is_framing_header(name::AbstractString)::Bool =
+    _key_eq(name, "content-length") || _key_eq(name, "transfer-encoding")
+
+# A response header pair that is safe to emit; framing headers are transport-owned.
+@inline function _valid_response_header(k::AbstractString, v::AbstractString)::Bool
+    return _valid_response_name(k) && _valid_response_value(v) && !_is_framing_header(k)
+end
+
+@noinline function _invalid_response_header(k, v)
+    throw(ArgumentError("invalid response header $(repr(k)) => $(repr(v)): " *
+                        "name must be an RFC 9110 token, value must not contain " *
+                        "CR/LF/control characters, and Content-Length/" *
+                        "Transfer-Encoding are framed by the transport"))
+end
+
+function _validate_response_headers(headers::Vector{Pair{String,String}})
+    for (k, v) in headers
+        _valid_response_header(k, v) || _invalid_response_header(k, v)
+    end
+    return headers
+end
+
 # --- Header Formatting ---
 
 """
     formatheaders(headers) → String
 
 Serialize headers into Mongoose C library format: `"Key: Value\\r\\n"`.
+Invalid or transport-framed headers are dropped.
 """
 function formatheaders(headers::Vector{Pair{String,String}})::String
     isempty(headers) && return ""
@@ -107,10 +183,13 @@ end
     formatheaders(io, headers)
 
 Write the Mongoose header framing for `headers` into `io` — used to assemble a
-response header block in one buffer (no intermediate String).
+response header block in one buffer (no intermediate String). Fields that
+would smuggle bytes (CR/LF/CTLs invalid name/value, or framing headers) are
+skipped as a last line of defense.
 """
 @inline function formatheaders(io::IO, headers::Vector{Pair{String,String}})
     for (k, v) in headers
+        _valid_response_header(k, v) || continue
         print(io, k, ": ", v, "\r\n")
     end
     return io
@@ -144,6 +223,73 @@ end
 
 @inline to_lower(b::UInt8) = (UInt8('A') <= b <= UInt8('Z')) ? (b | 0x20) : b
 
+# --- Allocation-free ASCII case-insensitive matching (header names/tokens) ---
+# Field names/tokens are ASCII (RFC 9110 §5.1); folding A-Z per byte never allocates.
+
+# Case-insensitive equality; either side may be mixed case.
+@inline function _ci_eq(a::AbstractString, b::AbstractString)::Bool
+    ncodeunits(a) == ncodeunits(b) || return false
+    @inbounds for i in 1:ncodeunits(a)
+        to_lower(codeunit(a, i)) == to_lower(codeunit(b, i)) || return false
+    end
+    return true
+end
+
+# Header-name equality (probe may be any case); zero allocation.
+@inline function _key_eq(k::AbstractString, probe::AbstractString)::Bool
+    ncodeunits(k) == ncodeunits(probe) || return false
+    @inbounds for i in 1:ncodeunits(k)
+        b = codeunit(k, i)
+        p = codeunit(probe, i)
+        (b == p || to_lower(b) == p || b == to_lower(p)) || return false
+    end
+    return true
+end
+
+# Does `s` start with `prefix` (which must be ASCII-lowercase)?
+@inline function _starts_ci(s::AbstractString, prefix::String)::Bool
+    ncodeunits(s) >= ncodeunits(prefix) || return false
+    @inbounds for i in 1:ncodeunits(prefix)
+        b = codeunit(s, i)
+        (b == codeunit(prefix, i) || to_lower(b) == codeunit(prefix, i)) || return false
+    end
+    return true
+end
+
+# Case-insensitive equality of the byte span [i0, i1] (inclusive) with `token`
+# (`token` must be ASCII-lowercase).
+@inline function _span_ci_eq(s::AbstractString, i0::Int, i1::Int, token::String)::Bool
+    (i1 - i0 + 1) == ncodeunits(token) || return false
+    @inbounds for k in 1:ncodeunits(token)
+        b = codeunit(s, i0 + k - 1)
+        (b == codeunit(token, k) || to_lower(b) == codeunit(token, k)) || return false
+    end
+    return true
+end
+
+# Comma-separated token lookup (case-insensitive, OWS/empty-tolerant);
+# allocation-free replacement for `any(t -> lowercase(strip(t)) == token, …)`.
+function _has_token(value::AbstractString, token::String)::Bool
+    n = ncodeunits(value)
+    i = 1
+    @inbounds while i <= n
+        b = codeunit(value, i)
+        if b == UInt8(',') || b == UInt8(' ') || b == UInt8('\t')
+            i += 1
+            continue
+        end
+        j = i
+        while j <= n
+            bb = codeunit(value, j)
+            (bb == UInt8(',') || bb == UInt8(' ') || bb == UInt8('\t')) && break
+            j += 1
+        end
+        _span_ci_eq(value, i, j - 1, token) && return true
+        i = j
+    end
+    return false
+end
+
 """
     sanitize_header_value(s) → String
 
@@ -157,6 +303,19 @@ Prevents CRLF injection, control characters, and excessive length.
         (b == 0x0d || b == 0x0a || b < 0x20) && return ""
     end
     return s
+end
+
+# RFC 6455 §4.1/§4.2.1: Sec-WebSocket-Key is the base64 encoding of a 16-byte
+# nonce: exactly 24 chars, 22 base64 alphabet chars followed by "==".
+function _valid_ws_key(s::AbstractString)::Bool
+    ncodeunits(s) == 24 || return false
+    @inbounds for i in 1:22
+        b = codeunit(s, i)
+        ok = (UInt8('A') <= b <= UInt8('Z')) || (UInt8('a') <= b <= UInt8('z')) ||
+             (UInt8('0') <= b <= UInt8('9')) || b == UInt8('+') || b == UInt8('/')
+        ok || return false
+    end
+    return codeunit(s, 23) == UInt8('=') && codeunit(s, 24) == UInt8('=')
 end
 
 """
@@ -187,4 +346,44 @@ method tokens are case-sensitive (RFC 9110 §9.1).
         return ccall(:memcmp, Cint, (Ptr{UInt8}, Ptr{UInt8}, Csize_t),
                      buf, pointer(token), len) == 0
     end
+end
+
+# --- HTTP-date (RFC 9110 §5.6.7 IMF-fixdate), pure Julia (trim-safe) ---
+
+const _WD_NAMES = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+const _MO_NAMES = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+@inline function _wr_digits(io::IO, n::Int, width::Int)
+    for shift in (width - 1):-1:0
+        write(io, UInt8('0') + UInt8((n ÷ 10^shift) % 10))
+    end
+    return nothing
+end
+
+# e.g. "Sun, 06 Nov 1994 08:49:37 GMT"
+function _http_date(t::Int64=floor(Int64, time()))::String
+    days = fld(t, 86400)
+    rem = Int(t - days * 86400)
+    z = days + 719468
+    era = fld(z >= 0 ? z : z - 146096, 146097)
+    doe = z - era * 146097
+    yoe = (doe - doe ÷ 1460 + doe ÷ 36524 - doe ÷ 146096) ÷ 365
+    y = Int(yoe + era * 400)
+    doy = doe - (365 * yoe + yoe ÷ 4 - yoe ÷ 100)
+    mp = (5 * doy + 2) ÷ 153
+    d = Int(doy - (153 * mp + 2) ÷ 5 + 1)
+    m = Int(mp < 10 ? mp + 3 : mp - 9)
+    y += m <= 2
+    dow = Int(mod(days + 4, 7)) + 1        # 1970-01-01 was a Thursday
+    io = IOBuffer(sizehint=32)
+    print(io, _WD_NAMES[dow], ", ")
+    _wr_digits(io, d, 2); write(io, ' ')
+    print(io, _MO_NAMES[m], ' ')
+    _wr_digits(io, y, 4); write(io, ' ')
+    _wr_digits(io, rem ÷ 3600, 2); write(io, ':')
+    _wr_digits(io, (rem % 3600) ÷ 60, 2); write(io, ':')
+    _wr_digits(io, rem % 60, 2)
+    write(io, " GMT")
+    return String(take!(io))
 end

@@ -1,5 +1,5 @@
 """
-    Authentication middleware — Bearer token and API key authentication.
+    Authentication middleware — Bearer token, API key, and HTTP Basic.
 """
 
 # Constant-time string comparison to prevent timing attacks
@@ -29,14 +29,16 @@ function (mw::Bearer)(request::Request, next::Function)
         return Response(Plain, "401 Unauthorized"; status=401, headers=["WWW-Authenticate" => "Bearer"])
     end
 
-    if length(auth_header) < 8 || !startswith(lowercase(auth_header), "bearer ")
+    if length(auth_header) < 8 || !_starts_ci(auth_header, "bearer ")
         return Response(Plain, "401 Unauthorized: Invalid scheme"; status=401, headers=["WWW-Authenticate" => "Bearer"])
     end
 
     token = auth_header[8:end]
 
     if !mw.validator(token)
-        return Response(Plain, "403 Forbidden: Invalid token"; status=403)
+        # RFC 6750 §3.1: invalid_token is a 401 challenge (not 403).
+        return Response(Plain, "401 Unauthorized: Invalid token"; status=401,
+                        headers=["WWW-Authenticate" => "Bearer"])
     end
 
     return next()
@@ -52,8 +54,8 @@ When called with a string, uses constant-time comparison to prevent timing attac
 
 # Example
 ```julia
-use!(server, bearer("my-secret-token"))
-use!(server, bearer(token -> token in valid_tokens))
+server = use(server, bearer("my-secret-token"))
+server = use(server, bearer(token -> token in valid_tokens))
 ```
 """
 bearer(validator::Function) = Bearer(validator)
@@ -72,7 +74,8 @@ function (mw::ApiKey)(request::Request, next::Function)
     apikey = get(request.headers, mw.header_name, nothing)
 
     if apikey === nothing || !any(k -> _constant_time_eq(apikey, k), mw.keys)
-        return Response(Plain, "401 Unauthorized: Invalid API key"; status=401)
+        return Response(Plain, "401 Unauthorized: Invalid API key"; status=401,
+                        headers=["WWW-Authenticate" => "ApiKey realm=\"restricted\""])
     end
 
     return next()
@@ -89,9 +92,9 @@ equivalent.
 
 # Example
 ```julia
-use!(server, apikey("key-123"))
-use!(server, apikey(Set(["key-123", "key-456"])))
-use!(server, apikey(["key-123"]); header_name="x-api-key")
+server = use(server, apikey("key-123"))
+server = use(server, apikey(Set(["key-123", "key-456"])))
+server = use(server, apikey(["key-123"]); header_name="x-api-key")
 ```
 """
 apikey(keys::Union{AbstractString,AbstractSet{<:AbstractString},AbstractVector{<:AbstractString}};
@@ -113,16 +116,18 @@ struct BasicAuth <: AbstractMiddleware
     user::String
     password::String
     realm::String
+    expected::String   # precomputed "Basic <base64(user:password)>"
+    function BasicAuth(user::String, password::String, realm::String)
+        _has_ctl(realm) && throw(ArgumentError("BasicAuth realm contains control characters"))
+        return new(user, password, realm, "Basic " * base64encode(user * ":" * password))
+    end
 end
 
 function (mw::BasicAuth)(request::Request, next::Function)
     auth_header = get(request.headers, "authorization", nothing)
-    expected = "Basic " * base64encode(mw.user * ":" * mw.password)
-
-    if auth_header !== nothing && _constant_time_eq(auth_header, expected)
+    if auth_header !== nothing && _constant_time_eq(auth_header, mw.expected)
         return next()
     end
-
     return Response(Plain, "401 Unauthorized"; status=401,
                     headers=["WWW-Authenticate" => "Basic realm=\"$(mw.realm)\""])
 end
@@ -135,7 +140,7 @@ comparison.
 
 # Example
 ```julia
-use!(server, basicauth("admin", ENV["ADMIN_PASSWORD"]))
+server = use(server, basicauth("admin", ENV["ADMIN_PASSWORD"]))
 ```
 """
 basicauth(user::String, password::String; realm::String="restricted") =

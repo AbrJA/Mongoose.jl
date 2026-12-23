@@ -17,15 +17,18 @@
 
     Semantics are identical to the generic path: exact (fixed) matches win,
     parametric routes resolve in registration order, the `"*"` catch-all is
-    the final fallback, and missing methods produce 405. HEAD is served only
-    by an explicit `head!` route (no auto-HEAD fallback).
+    the final fallback, missing methods produce 405, and an unparseable typed
+    capture produces 400; unrecognized method tokens produce `501 Not
+    Implemented`. HEAD prefers an explicit `head!` route and otherwise falls
+    back to the GET endpoint (auto-HEAD, RFC 9110 §9.1).
 """
 
 # --- Prebuilt 0-arity terminal: calls a handler with a baked concrete type ---
 
-# Pre-built short-circuit terminals (immutable singletons; mirror the generic
-# path's inline 404/405 producers).
+# Pre-built short-circuit terminals (mirror the generic path's producers).
 const TERM_404 = (req) -> Response(Plain, "404 Not Found"; status=404)
+const TERM_400 = (req) -> Response(Plain, "400 Bad Request"; status=400)
+const TERM_501 = (req) -> Response(Plain, "501 Not Implemented"; status=501)
 
 """
     Terminal{H} — pre-built terminal for a fixed route / catch-all.
@@ -80,8 +83,8 @@ end
 @inline _bake_slot(::Nothing) = nothing
 @inline _bake_slot(ep::Endpoint) = _bake_action(ep)
 
-# HEAD slot: served only by an explicit `head!` route — there is no auto-HEAD
-# fallback, so a GET-only route answers 405 for HEAD.
+# HEAD slot: explicit `head!` only. Auto-HEAD falls back to the GET terminal in
+# `_compiled_terminal` (two-pass: explicit HEAD wins, else GET serves HEAD).
 @inline _bake_head_slot(ep::Endpoint, ::Any) = _bake_action(ep)
 @inline _bake_head_slot(::Nothing, ::Any) = nothing
 
@@ -97,7 +100,7 @@ end
 end
 @inline _bake_param_slot(::Nothing, ::Type) = nothing
 
-# Parametric HEAD slot: explicit `head!` routes only (no auto-HEAD fallback).
+# Parametric HEAD slot: explicit `head!` only (auto-HEAD uses the GET slot).
 @inline _bake_param_head_slot(ep::Endpoint, ::Union{Nothing,Endpoint}, ::Type{P}) where {P} =
     _bake_param_slot(ep, P)
 @inline _bake_param_head_slot(::Nothing, ::Union{Nothing,Endpoint}, ::Type) = nothing
@@ -344,6 +347,40 @@ end
     return _walk_ops(node.ops, s, 1, ())
 end
 
+# (parse_failed, structurally_matched): a failed capture must still walk the
+# rest of the pattern (`/users/abraham` vs `/users/:id::Int/posts` → 404).
+@inline _walk_ops_parsefail(::Tuple{}, s::AbstractString, i::Int) =
+    (false, _only_slashes(s, i))
+@inline function _walk_ops_parsefail(ops::Tuple, s::AbstractString, i::Int)
+    op = ops[1]
+    rest = Base.tail(ops)
+    if op isa LitOp
+        j0, j1, ni = _next_seg(s, i)
+        (j0 != 0 && _bytes_eq(s, j0, j1, op.text)) || return (false, false)
+        return _walk_ops_parsefail(rest, s, ni)
+    elseif op isa CaptureOp
+        j0, j1, ni = _next_seg(s, i)
+        j0 == 0 && return (false, false)
+        failed = op.parse(s, j0, j1) === nothing
+        rest_failed, matched = _walk_ops_parsefail(rest, s, ni)
+        return (failed || rest_failed, matched)
+    else # WildOp — consumes the remainder, so the path matches structurally
+        return _walk_ops_parsefail(rest, s, ncodeunits(s) + 1)
+    end
+end
+
+# True when the path matches structurally but a capture fails to parse (400).
+@inline function _walk_segs_parsefail(node::CompiledParam, s::AbstractString)
+    failed, matched = _walk_ops_parsefail(node.ops, s, 1)
+    return failed && matched
+end
+
+@inline _scan_parsefail(::Tuple{}, clean::AbstractString) = false
+@inline function _scan_parsefail(chain::Tuple, clean::AbstractString)
+    _walk_segs_parsefail(chain[1], clean) && return true
+    return _scan_parsefail(Base.tail(chain), clean)
+end
+
 # --- Dispatch through the compiled table ---
 
 # Fixed/catch-all node: method → baked terminal, else 405.
@@ -379,23 +416,50 @@ end
     return _param_action(node, method, p)
 end
 
+# Explicit-HEAD scan: first path-matching node that actually carries a `head!`
+# slot (skips GET-only matches so an explicit HEAD route later still wins).
+@inline _scan_head_explicit(::Tuple{}, clean::AbstractString) = nothing
+@inline function _scan_head_explicit(chain::Tuple, clean::AbstractString)
+    node = chain[1]
+    if node.head !== nothing
+        p = _walk_segs(node, clean)
+        p === nothing || return node.head(p)
+    end
+    return _scan_head_explicit(Base.tail(chain), clean)
+end
+
 """
     _compiled_terminal(d, method, clean) → callable
 
 Resolve a frozen request into a pre-built terminal (a `Function` or a
 `BoundParams` functor). Fixed paths first, then parametric routes in
 registration order, then the `"*"` catch-all; no match yields the pre-built
-404 terminal.
+404 terminal, or 400 when a typed capture failed to parse.
 """
 @inline function _compiled_terminal(d::CompiledDispatch, method::Symbol,
                                     clean::AbstractString)
+    method === :unknown && return TERM_501
+    if method === :head
+        # Two-pass auto-HEAD: explicit HEAD endpoint wins; otherwise GET serves
+        # HEAD (the response body is suppressed by the core pipeline).
+        p = get(d.fixed, clean, nothing)
+        if p !== nothing
+            p.head !== nothing && return p.head
+            return _compiled_terminal(d, :get, clean)
+        end
+        t = _scan_head_explicit(d.chain, clean)
+        t === nothing || return t
+        w = d.wildcard
+        (w !== nothing && w.head !== nothing) && return w.head
+        return _compiled_terminal(d, :get, clean)
+    end
     p = get(d.fixed, clean, nothing)
     p !== nothing && return _action(p, method)
     t = _scan(d.chain, method, clean)
     t === nothing || return t
     w = d.wildcard
     w !== nothing && return _action(w, method)
-    return TERM_404
+    return _scan_parsefail(d.chain, clean) ? TERM_400 : TERM_404
 end
 
 # --- Pipeline entry point ---
@@ -403,5 +467,5 @@ end
 function getterminal(r::Router, req::Request)
     c = r.compiled
     c === nothing && return nothing
-    return _compiled_terminal(c, req.method, stripquery(req.uri))
+    return _compiled_terminal(c, _match_method(req.method), stripquery(req.uri))
 end
