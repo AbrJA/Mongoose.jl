@@ -241,8 +241,8 @@ sendws(app, client, "just for you")                # from a handler/task
 Every callback receives a `WSClient` — `id`, `uri`, `request` (the handshake
 request: DI services, headers, `remote_addr`), and per-connection `state`
 created in `on_open` and released with the connection. Messages from one
-connection may run concurrently on the worker pool; lock `state` mutations
-when that matters.
+connection are dispatched in arrival order by default (`ws_ordered=true`);
+`App(N; ws_ordered=false)` opts into concurrent dispatch.
 
 WebSocket paths support the same typed captures as HTTP routes:
 
@@ -259,20 +259,17 @@ A capture that fails to parse is "no WS match" — the request falls through to
 the HTTP pipeline (404). `@routes` blocks accept parametric `ws(...)` paths
 too, with the same typed params and full AOT/trim support.
 
-> WebSocket **handshakes run through the middleware pipeline**, so
-> `use(app, bearer(...))`, `apikey`, `ratelimit`, `logger`, and path-scoped
-> `use(app, mw; paths=["/ws"])` protect WS endpoints exactly like HTTP. A
-> middleware that short-circuits (401/403/429) aborts the upgrade; `on_open`
-> receives the same request (with DI services). Keep handshake middleware
-> fast — it runs on the event-loop thread.
->
-> Slow WS readers are protected too: pushes beyond `send_buffer_bytes`
-> (default 1 MiB) unsent are dropped (not buffered), and
-> `mongoose_ws_frames_dropped` counts them — clients resync on reconnect.
->
-> Note: unmasked client frames are tolerated (Mongoose's parser does not
-> enforce RFC 6455 §5.1 masking). Browsers always mask and there is no
-> server-side security impact.
+**WebSocket handshakes run through the middleware pipeline**, so
+`use(app, bearer(...))`, `apikey`, `ratelimit`, `logger`, and path-scoped
+`use(app, mw; paths=["/ws"])` protect WS endpoints exactly like HTTP. A
+short-circuiting response (401/403/429) aborts the upgrade; `on_open`
+receives the same request (with DI services). Keep handshake middleware fast
+— it runs on the event-loop thread.
+
+Slow WS readers are protected: unsent pushes beyond `send_buffer_bytes`
+(default 1 MiB) are dropped (counted by `mongoose_ws_frames_dropped`), not
+buffered. Unmasked client frames are tolerated (Mongoose's parser does not
+enforce RFC 6455 §5.1 masking; browsers always mask).
 
 ```julia
 route!(app, :get, "/events") do req
@@ -423,52 +420,32 @@ Mongoose.length(::MyRouter) = 0
 
 ## RFC conformance & known limitations
 
-Wire-level RFC checks live in `test/http/rfc.jl` and the suite: HTTP/1.1
-requires exactly one valid `Host` (`400`) with strict authority syntax,
-absolute-form targets validate their authority and use it as `Host`
-(`400` on malformed), `OPTIONS *` answers `200` + `Allow`, `405` carries
-`Allow` (HEAD included whenever GET exists), unrecognized methods answer
-`501`, unsupported HTTP versions answer `505`, every response carries `Date`,
-every `401` carries `WWW-Authenticate`, `Connection: close` is echoed,
-CL+TE smuggling is dropped, HEAD/204/304 responses carry no body (204/304
-bodies are stripped in Julia), repeated request field lines combine per RFC
-9110 §5.3 (`Cookie` with `; `, `Set-Cookie` separate), `compress()` honors
-`Accept-Encoding` qvalues/wildcards and merges `Vary`, ETag `304`s keep the
-required caching headers, `Response` status codes must be 100–599, strict
-IPv6/IPvFuture/zone authority validation runs for `Host` and absolute-form
-targets, HTTP/1.0 streaming responses are close-delimited without
-`Transfer-Encoding` (HTTP/1.1 stays chunked), and `Expect: 100-continue` is
-answered with `100 Continue` (RFC 9110 §10.1.1).
-Unsafe response header names/values or transport-framed headers
-(`Content-Length`/`Transfer-Encoding`) are rejected at `Response`
-construction and dropped at serialization as defense in depth.
+Wire-level checks live in `test/http/rfc.jl`. Enforced in Julia:
 
-- **HEAD**: GET routes answer HEAD automatically (body suppressed; an explicit
-  `head!` route wins), and `Allow` lists HEAD whenever GET exists. Streaming
-  GET handlers map to an empty buffered response on HEAD.
-- **WebSocket**: messages from one connection are dispatched in arrival order
-  by default (`ws_ordered=true`; one handler in flight per connection, waiting
-  frames bounded by `queue_size`). `App(N; ws_ordered=false)` opts into
-  concurrent handler execution for throughput (per-connection ordering is then
-  not guaranteed). Handshakes require `Sec-WebSocket-Version: 13` (other
-  versions get `426` + `Sec-WebSocket-Version: 13`, missing version `400`) and
-  a valid 16-byte base64 `Sec-WebSocket-Key` (`400`). Frame-level checks (RSV,
-  control frames, size, UTF-8) run in Julia; masking/fragmentation/close
-  reassembly are delegated to the Mongoose C parser. Subprotocol selection is
-  not implemented (the server omits `Sec-WebSocket-Protocol`).
+- **HTTP**: strict `Host`/authority validation (incl. IPv6/IPvFuture) and
+  `400`/close on malformed `Host` or unsupported HTTP versions (`505`);
+  absolute-form targets use their authority; `OPTIONS *`, `405 Allow`
+  (HEAD-aware), `501` unknown methods, `Date` on every response, `401`
+  `WWW-Authenticate`, `Connection: close` echo, and CL+TE smuggling drop.
+- **Response/request semantics**: `Response` status `100..599`; response
+  headers reject/drop CR/LF/CTLs and `Content-Length`/`Transfer-Encoding`;
+  repeated request headers combine (`Cookie` with `; `, `Set-Cookie`
+  separate); ETag `304` keeps caching headers; `Accept-Encoding`
+  qvalues/wildcards merge `Vary`; `HEAD`/`204`/`304` bodies are suppressed;
+  HTTP/1.0 streams are close-delimited (HTTP/1.1 chunked);
+  `Expect: 100-continue` gets `100 Continue`.
+- **Routing/WS**: `GET` routes answer `HEAD` (explicit `head!` wins);
+  WS handshakes run through middleware (`use(app, bearer(...))`, `apikey`,
+  …), ordered per connection by default (`ws_ordered=true`), require
+  version 13/key (400/426), and validate RSV/control/size/UTF-8 frames.
 
-Carried by the Mongoose C library or by design (backlog for a Mongoose_jll
-helper update):
+Known limitations (C library / JLL backlog):
 
-- `Content-Length` is emitted on `204`/`304`/HEAD responses — the C
-  `mg_http_reply` path always writes it (RFC 9110 §8.6 forbids it for `204`
-  and requires the `200` length for `304`/`HEAD`).
-- Malformed framing (duplicate/invalid `Content-Length`, unknown
-  `Transfer-Encoding`) is closed by the C parser without a `400`/`501`
-  (fail-closed; request smuggling is prevented). The C parser also closes
-  connections carrying duplicate `Connection` header lines without a response
-  (Julia-side repeated-header combining applies to requests that reach it).
-- HTTP/1.1 only (no HTTP/2); TLS 1.3 only.
+- `Content-Length` is emitted on `204`/`304`/HEAD responses (RFC 9110 §8.6).
+- Malformed framing (duplicate/invalid CL, unknown TE) and duplicate
+  `Connection` lines are closed silently by C instead of `400`/`501`.
+- HTTP/1.1 only, TLS 1.3 only; WS masking/fragmentation/close reassembly is
+  delegated to C, and subprotocols are not implemented.
 
 ## License
 
