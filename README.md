@@ -21,7 +21,7 @@
 ## ✨ Why Mongoose.jl?
 
 - ⚡ **Fast** — precompiled cold start; `freeze!` compiles the route table so
-  warm dispatch stays at ~180 ns (fixed routes) / ~500 ns (typed params) with
+  warm dispatch stays at ~250 ns (fixed routes) / ~490 ns (typed params) with
   minimal allocation.
 - 🧪 **Testable without FFI** — `FakeTransport` drives the full pipeline in pure
   Julia: no ports, no C library, deterministic tests.
@@ -32,9 +32,9 @@
   Server-Sent Events on the same port, with backpressure and graceful drain.
 - 🔌 **Replaceable parts** — router, executor, and transport sit behind small
   protocols; the core has no FFI dependency and can be swapped or embedded.
-- 🛡️ **Production defaults** — graceful shutdown on SIGINT **and SIGTERM**,
-  request timeouts, header timeouts, connection caps, 503 backpressure, typed
-  error handlers, dependency injection.
+- 🛡️ **Production features** — graceful shutdown on SIGINT **and SIGTERM**,
+  optional request/header/body timeouts, connection caps, 503 backpressure,
+  typed error handlers, dependency injection.
 
 ---
 
@@ -161,7 +161,7 @@ serve!(app, "public"; uri_prefix="/static")             # C-level static files
 **Registration rule** — functions that change the app's typed configuration
 return a rebuilt `App`: `use`, `provide`, `trap`, `onstart`, `onstop`,
 `background`. Functions that mutate shared build-phase state keep the bang:
-`route!`, `ws!`, `serve!`.
+`route!`, `ws!`, `serve!`, `mount!`.
 
 Custom middleware — a closure or a small type:
 
@@ -210,6 +210,7 @@ app = trap(app, 404) do req
     json(Dict("error" => "not found"); status=404)
 end
 
+struct AccountGone <: Exception end       # your exception type
 app = trap(app, AccountGone) do req, e      # typed exception handler
     json(Dict("error" => "gone"); status=410)
 end
@@ -227,15 +228,18 @@ ws!(app, "/chat";
         true
     end,
     on_message = (msg, client) -> begin
-        db = service(client.request, Val(:db))  # DI, headers, remote_addr
+        # service(client.request, Val(:db)) for DI; client.request also has
+        # headers and remote_addr.
         Message("Echo: " * String(msg.data))
     end,
-    on_close = client -> @info "disconnected" id=client.id,
+    on_close = client -> begin
+        @info "disconnected" id=client.id
+    end,
 )
 
-# Server-initiated push: every client of a path, or one specific client.
-broadcastws(app, "/chat", "Server announcement")   # thread-safe, any task
-sendws(app, client, "just for you")                # from a handler/task
+# Server-initiated push: all clients of a path, or one specific client.
+broadcastws(app, "/chat", "Server announcement")   # async executor; any task
+sendws(app, client, "just for you")                # handler (sync) / any task (async)
 ```
 
 Every callback receives a `WSClient` — `id`, `uri`, `request` (the handshake
@@ -266,10 +270,11 @@ short-circuiting response (401/403/429) aborts the upgrade; `on_open`
 receives the same request (with DI services). Keep handshake middleware fast
 — it runs on the event-loop thread.
 
-Slow WS readers are protected: unsent pushes beyond `send_buffer_bytes`
-(default 1 MiB) are dropped (counted by `mongoose_ws_frames_dropped`), not
-buffered. Unmasked client frames are tolerated (Mongoose's parser does not
-enforce RFC 6455 §5.1 masking; browsers always mask).
+In async mode, slow WS readers are protected: unsent pushes beyond
+`send_buffer_bytes` (default 1 MiB) are dropped (counted by
+`mongoose_ws_frames_dropped`), not buffered. Unmasked client frames are
+tolerated (Mongoose's parser does not enforce RFC 6455 §5.1 masking; browsers
+always mask).
 
 ```julia
 route!(app, :get, "/events") do req
@@ -306,7 +311,9 @@ app = App(4;                         # N = worker pool; App() = sync inline
 ```
 
 Units are explicit in every name: `_ms` for timeouts, `_seconds` for protocol
-durations, `_bytes` for sizes. Optional values are disabled with `nothing`.
+durations, `_bytes` for sizes. Optional headers/features are disabled with
+`nothing` (e.g. `security(csp=nothing)`, `health(ready_path=nothing)`);
+timeouts/size limits use `0` where noted.
 
 HTTPS is native:
 
@@ -333,20 +340,36 @@ start!(app; port=8443)
 - **Introspection** — `isrunning(app)`, `url(app)`, `length(app)`,
   `matchroute(app, …)`, `hasroute(app, path)`.
 
+**Lifecycle hooks and background work** — `onstart`/`onstop` run around
+`start!`/`shutdown!` (open/close a pool before serving and during shutdown);
+`background` registers a tracked task started with the server:
+
 ```julia
-app = onstart(app) do; @info "starting"; connect_database!() end
-app = onstop(app)  do; @info "stopping"; close_database!() end
+app = onstart(app) do
+    @info "starting"
+    connect_database!()
+end
+
+app = onstop(app) do
+    @info "stopping"
+    close_database!()
+end
 
 app = background(app) do
-    while true
+    while isrunning(app)
         cleanup_expired_sessions!()
         sleep(60)
     end
 end
 ```
 
-Dependency injection is a typed NamedTuple; `withservices` gives type-stable
-access inside the closure:
+Hook errors are logged (startup continues, shutdown proceeds).
+`shutdown!` waits up to `drain_timeout_ms` for background tasks to finish;
+Julia tasks cannot be killed, so tasks still sleeping after the grace period
+are left running.
+
+**Dependency injection** — services are a typed `NamedTuple`; `withservices`
+gives type-stable access inside the closure:
 
 ```julia
 app = App(; services=(db=connect_to_database(), cache=RedisPool()))
@@ -392,13 +415,14 @@ submit!(fe, () -> "work")   # enqueued, not run
 
 ## 🔌 Pluggable Components
 
-Each boundary is a replacement point: `App(router=my_router)`,
-`App(n)` chooses the executor (or inject it explicitly and type-stably
-with `App(executor=AsyncExecutor(n))`), and `AbstractTransport` declares its
-capabilities (`supportsws`, `supportstls`, `supportsstream`).
+Each boundary is a replacement point: `App(router=my_router)` swaps the
+router, `App()` runs inline (`SyncExecutor`), `App(n)` uses an `n`-worker
+`AsyncExecutor` (or inject explicitly with `App(executor=…)`), and
+`AbstractTransport` declares its capabilities (`supportsws`, `supportstls`,
+`supportsstream`).
 
-Exports are the consumer surface; to *extend* the framework, import exactly
-what you extend (required to add methods anyway):
+The facade exports the consumer surface; to *extend* the framework, import
+the extension types and functions you extend:
 
 ```julia
 import Mongoose: AbstractRouter, route!, matchroute, hasroute,
