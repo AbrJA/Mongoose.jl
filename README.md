@@ -21,7 +21,7 @@
 ## ✨ Why Mongoose.jl?
 
 - ⚡ **Fast** — precompiled cold start; `freeze!` compiles the route table so
-  warm dispatch stays at ~180 ns (fixed routes) / ~500 ns (typed params) with
+  warm dispatch stays at ~250 ns (fixed routes) / ~490 ns (typed params) with
   minimal allocation.
 - 🧪 **Testable without FFI** — `FakeTransport` drives the full pipeline in pure
   Julia: no ports, no C library, deterministic tests.
@@ -32,9 +32,9 @@
   Server-Sent Events on the same port, with backpressure and graceful drain.
 - 🔌 **Replaceable parts** — router, executor, and transport sit behind small
   protocols; the core has no FFI dependency and can be swapped or embedded.
-- 🛡️ **Production defaults** — graceful shutdown on SIGINT **and SIGTERM**,
-  request timeouts, header timeouts, connection caps, 503 backpressure, typed
-  error handlers, dependency injection.
+- 🛡️ **Production features** — graceful shutdown on SIGINT **and SIGTERM**,
+  optional request/header/body timeouts, connection caps, 503 backpressure,
+  typed error handlers, dependency injection.
 
 ---
 
@@ -161,7 +161,7 @@ serve!(app, "public"; uri_prefix="/static")             # C-level static files
 **Registration rule** — functions that change the app's typed configuration
 return a rebuilt `App`: `use`, `provide`, `trap`, `onstart`, `onstop`,
 `background`. Functions that mutate shared build-phase state keep the bang:
-`route!`, `ws!`, `serve!`.
+`route!`, `ws!`, `serve!`, `mount!`.
 
 Custom middleware — a closure or a small type:
 
@@ -210,6 +210,7 @@ app = trap(app, 404) do req
     json(Dict("error" => "not found"); status=404)
 end
 
+struct AccountGone <: Exception end       # your exception type
 app = trap(app, AccountGone) do req, e      # typed exception handler
     json(Dict("error" => "gone"); status=410)
 end
@@ -227,22 +228,25 @@ ws!(app, "/chat";
         true
     end,
     on_message = (msg, client) -> begin
-        db = service(client.request, Val(:db))  # DI, headers, remote_addr
+        # service(client.request, Val(:db)) for DI; client.request also has
+        # headers and remote_addr.
         Message("Echo: " * String(msg.data))
     end,
-    on_close = client -> @info "disconnected" id=client.id,
+    on_close = client -> begin
+        @info "disconnected" id=client.id
+    end,
 )
 
-# Server-initiated push: every client of a path, or one specific client.
-broadcastws(app, "/chat", "Server announcement")   # thread-safe, any task
-sendws(app, client, "just for you")                # from a handler/task
+# Server-initiated push: all clients of a path, or one specific client.
+broadcastws(app, "/chat", "Server announcement")   # async executor; any task
+sendws(app, client, "just for you")                # handler (sync) / any task (async)
 ```
 
 Every callback receives a `WSClient` — `id`, `uri`, `request` (the handshake
 request: DI services, headers, `remote_addr`), and per-connection `state`
 created in `on_open` and released with the connection. Messages from one
-connection may run concurrently on the worker pool; lock `state` mutations
-when that matters.
+connection are dispatched in arrival order by default (`ws_ordered=true`);
+`App(N; ws_ordered=false)` opts into concurrent dispatch.
 
 WebSocket paths support the same typed captures as HTTP routes:
 
@@ -259,20 +263,13 @@ A capture that fails to parse is "no WS match" — the request falls through to
 the HTTP pipeline (404). `@routes` blocks accept parametric `ws(...)` paths
 too, with the same typed params and full AOT/trim support.
 
-> WebSocket **handshakes run through the middleware pipeline**, so
-> `use(app, bearer(...))`, `apikey`, `ratelimit`, `logger`, and path-scoped
-> `use(app, mw; paths=["/ws"])` protect WS endpoints exactly like HTTP. A
-> middleware that short-circuits (401/403/429) aborts the upgrade; `on_open`
-> receives the same request (with DI services). Keep handshake middleware
-> fast — it runs on the event-loop thread.
->
-> Slow WS readers are protected too: pushes beyond `send_buffer_bytes`
-> (default 1 MiB) unsent are dropped (not buffered), and
-> `mongoose_ws_frames_dropped` counts them — clients resync on reconnect.
->
-> Note: unmasked client frames are tolerated (Mongoose's parser does not
-> enforce RFC 6455 §5.1 masking). Browsers always mask and there is no
-> server-side security impact.
+WebSocket handshakes run through the middleware pipeline, so
+`use(app, bearer(...))`, `apikey`, `ratelimit`, `logger`, and path-scoped
+`use(app, mw; paths=["/ws"])` protect WS endpoints like HTTP; short-circuit
+responses (401/403/429) abort the upgrade (keep handshake middleware fast).
+In async mode, pushes beyond `send_buffer_bytes` are dropped (counted by
+`mongoose_ws_frames_dropped`); unmasked client frames are tolerated
+(Mongoose does not enforce RFC 6455 masking).
 
 ```julia
 route!(app, :get, "/events") do req
@@ -309,7 +306,9 @@ app = App(4;                         # N = worker pool; App() = sync inline
 ```
 
 Units are explicit in every name: `_ms` for timeouts, `_seconds` for protocol
-durations, `_bytes` for sizes. Optional values are disabled with `nothing`.
+durations, `_bytes` for sizes. Optional headers/features are disabled with
+`nothing` (e.g. `security(csp=nothing)`, `health(ready_path=nothing)`);
+timeouts/size limits use `0` where noted.
 
 HTTPS is native:
 
@@ -336,20 +335,36 @@ start!(app; port=8443)
 - **Introspection** — `isrunning(app)`, `url(app)`, `length(app)`,
   `matchroute(app, …)`, `hasroute(app, path)`.
 
+**Lifecycle hooks and background work** — `onstart`/`onstop` run around
+`start!`/`shutdown!` (open/close a pool before serving and during shutdown);
+`background` registers a tracked task started with the server:
+
 ```julia
-app = onstart(app) do; @info "starting"; connect_database!() end
-app = onstop(app)  do; @info "stopping"; close_database!() end
+app = onstart(app) do
+    @info "starting"
+    connect_database!()
+end
+
+app = onstop(app) do
+    @info "stopping"
+    close_database!()
+end
 
 app = background(app) do
-    while true
+    while isrunning(app)
         cleanup_expired_sessions!()
         sleep(60)
     end
 end
 ```
 
-Dependency injection is a typed NamedTuple; `withservices` gives type-stable
-access inside the closure:
+Hook errors are logged (startup continues, shutdown proceeds).
+`shutdown!` waits up to `drain_timeout_ms` for background tasks to finish;
+Julia tasks cannot be killed, so tasks still sleeping after the grace period
+are left running.
+
+**Dependency injection** — services are a typed `NamedTuple`; `withservices`
+gives type-stable access inside the closure:
 
 ```julia
 app = App(; services=(db=connect_to_database(), cache=RedisPool()))
@@ -395,13 +410,14 @@ submit!(fe, () -> "work")   # enqueued, not run
 
 ## 🔌 Pluggable Components
 
-Each boundary is a replacement point: `App(router=my_router)`,
-`App(n)` chooses the executor (or inject it explicitly and type-stably
-with `App(executor=AsyncExecutor(n))`), and `AbstractTransport` declares its
-capabilities (`supportsws`, `supportstls`, `supportsstream`).
+Each boundary is a replacement point: `App(router=my_router)` swaps the
+router, `App()` runs inline (`SyncExecutor`), `App(n)` uses an `n`-worker
+`AsyncExecutor` (or inject explicitly with `App(executor=…)`), and
+`AbstractTransport` declares its capabilities (`supportsws`, `supportstls`,
+`supportsstream`).
 
-Exports are the consumer surface; to *extend* the framework, import exactly
-what you extend (required to add methods anyway):
+The facade exports the consumer surface; to *extend* the framework, import
+the extension types and functions you extend:
 
 ```julia
 import Mongoose: AbstractRouter, route!, matchroute, hasroute,
@@ -423,52 +439,17 @@ Mongoose.length(::MyRouter) = 0
 
 ## RFC conformance & known limitations
 
-Wire-level RFC checks live in `test/http/rfc.jl` and the suite: HTTP/1.1
-requires exactly one valid `Host` (`400`) with strict authority syntax,
-absolute-form targets validate their authority and use it as `Host`
-(`400` on malformed), `OPTIONS *` answers `200` + `Allow`, `405` carries
-`Allow` (HEAD included whenever GET exists), unrecognized methods answer
-`501`, unsupported HTTP versions answer `505`, every response carries `Date`,
-every `401` carries `WWW-Authenticate`, `Connection: close` is echoed,
-CL+TE smuggling is dropped, HEAD/204/304 responses carry no body (204/304
-bodies are stripped in Julia), repeated request field lines combine per RFC
-9110 §5.3 (`Cookie` with `; `, `Set-Cookie` separate), `compress()` honors
-`Accept-Encoding` qvalues/wildcards and merges `Vary`, ETag `304`s keep the
-required caching headers, `Response` status codes must be 100–599, strict
-IPv6/IPvFuture/zone authority validation runs for `Host` and absolute-form
-targets, HTTP/1.0 streaming responses are close-delimited without
-`Transfer-Encoding` (HTTP/1.1 stays chunked), and `Expect: 100-continue` is
-answered with `100 Continue` (RFC 9110 §10.1.1).
-Unsafe response header names/values or transport-framed headers
-(`Content-Length`/`Transfer-Encoding`) are rejected at `Response`
-construction and dropped at serialization as defense in depth.
+Wire-level checks live in `test/http/rfc.jl` (details in `CHANGELOG.md`).
+Enforced in Julia: strict `Host`/authority and HTTP version (`400`/`505`),
+`OPTIONS *`/`Allow`/`501`, `Date`/`WWW-Authenticate`/close echo, header
+injection + status validation, combined request headers, ETag `304`, `Vary`/
+`Accept-Encoding`, bodyless `HEAD`/`204`/`304`, HTTP/1.0 close-delimited
+streams, `100 Continue`, auto-`HEAD`, and WS handshake/frame checks.
 
-- **HEAD**: GET routes answer HEAD automatically (body suppressed; an explicit
-  `head!` route wins), and `Allow` lists HEAD whenever GET exists. Streaming
-  GET handlers map to an empty buffered response on HEAD.
-- **WebSocket**: messages from one connection are dispatched in arrival order
-  by default (`ws_ordered=true`; one handler in flight per connection, waiting
-  frames bounded by `queue_size`). `App(N; ws_ordered=false)` opts into
-  concurrent handler execution for throughput (per-connection ordering is then
-  not guaranteed). Handshakes require `Sec-WebSocket-Version: 13` (other
-  versions get `426` + `Sec-WebSocket-Version: 13`, missing version `400`) and
-  a valid 16-byte base64 `Sec-WebSocket-Key` (`400`). Frame-level checks (RSV,
-  control frames, size, UTF-8) run in Julia; masking/fragmentation/close
-  reassembly are delegated to the Mongoose C parser. Subprotocol selection is
-  not implemented (the server omits `Sec-WebSocket-Protocol`).
-
-Carried by the Mongoose C library or by design (backlog for a Mongoose_jll
-helper update):
-
-- `Content-Length` is emitted on `204`/`304`/HEAD responses — the C
-  `mg_http_reply` path always writes it (RFC 9110 §8.6 forbids it for `204`
-  and requires the `200` length for `304`/`HEAD`).
-- Malformed framing (duplicate/invalid `Content-Length`, unknown
-  `Transfer-Encoding`) is closed by the C parser without a `400`/`501`
-  (fail-closed; request smuggling is prevented). The C parser also closes
-  connections carrying duplicate `Connection` header lines without a response
-  (Julia-side repeated-header combining applies to requests that reach it).
-- HTTP/1.1 only (no HTTP/2); TLS 1.3 only.
+Known limitations (C/JLL backlog): `Content-Length` on `204`/`304`/HEAD;
+malformed framing and duplicate `Connection` lines closed silently by C
+instead of `400`/`501`; HTTP/1.1 and TLS 1.3 only; WS masking/fragmentation/
+close reassembly delegated to C, no subprotocol negotiation.
 
 ## License
 
