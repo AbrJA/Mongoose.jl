@@ -67,12 +67,14 @@ listeners.
 
     The producer writes chunks to `channel` from a separate task; the event
     loop drains the channel on the poll thread (`drain_streams!`) and sends
-    bytes via the C connection (which is not thread-safe).
+    bytes via the C connection (which is not thread-safe). `chunked` selects
+    HTTP/1.1 chunk framing; HTTP/1.0 streams are raw close-delimited bytes.
 """
 mutable struct ActiveStream
     channel::Channel{Union{Vector{UInt8},Nothing}}
     conn::MgConnection
     done::Bool
+    chunked::Bool   # false for HTTP/1.0 (raw close-delimited body)
 end
 
 # --- ServerConfig — Immutable configuration separated from runtime state ---
@@ -175,6 +177,7 @@ mutable struct RunState
     awaiting_headers::Dict{Ptr{Cvoid},Float64}  # conns without complete headers yet
     awaiting_body::Dict{Ptr{Cvoid},Float64}     # conns whose headers arrived, body pending
     conn_addr::Dict{Ptr{Cvoid},String}   # formatted peer IP, one per connection
+    conn_http10::Dict{Ptr{Cvoid},Bool}   # connections whose request is HTTP/1.0
     ws_dropped::Threads.Atomic{UInt64}   # WS pushes dropped (queue full / send cap)
     bg_tasks::Vector{Task}
     bg_lock::Threads.SpinLock            # guards bg_tasks (workers push)
@@ -186,7 +189,7 @@ RunState() = RunState(Threads.Atomic{Bool}(false), nothing, nothing, Manager(emp
     Threads.Atomic{UInt64}(0), Threads.Atomic{UInt64}(0),
     Dict{Int,MgConnection}(), Dict{Int,ActiveStream}(),
     Dict{Ptr{Cvoid},Float64}(), Dict{Ptr{Cvoid},Float64}(), Dict{Ptr{Cvoid},Float64}(),
-    Dict{Ptr{Cvoid},String}(),
+    Dict{Ptr{Cvoid},String}(), Dict{Ptr{Cvoid},Bool}(),
     Threads.Atomic{UInt64}(0), Task[], Threads.SpinLock(), nothing)
 
 # --- Background task tracking (workers push, loop prunes) ---
@@ -394,6 +397,7 @@ function teardown!(app::App)
         close(st.channel)
     end
     empty!(app.runtime.streams)
+    empty!(app.runtime.conn_http10)
     free!(app.runtime.manager)
 end
 

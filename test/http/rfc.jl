@@ -50,11 +50,15 @@ end
             @test startswith(r, "HTTP/1.1 200")
 
             # Strict authority syntax (RFC 3986 / RFC 9110 §7.2).
-            for bad in ("a/b", "a?b", "a#b", "a@b", "a:xyz", "a:1:2", "[bad]", "[]", "%ZZ")
+            for bad in ("a/b", "a?b", "a#b", "a@b", "a:xyz", "a:1:2", "[bad]", "[]", "%ZZ",
+                        "[::::]", "[1::2::3]", "[1:2:3:4:5:6:7]", "[1:2:3:4:5:6:7:8:9]",
+                        "[1:2:3:4:5:6:7:8::]", "[::1.2.3.999]", "[::1.2.3]", "[1]", "[:]",
+                        "[12345::]", "[fe80::1%25]", "[::1.2.3.4.5]")
                 r = _raw_http(port, "GET / HTTP/1.1\r\nHost: $bad\r\nConnection: close\r\n\r\n")
                 @test startswith(r, "HTTP/1.1 400")
             end
-            for good in ("example.com:8080", "[::1]:8080", "[2001:db8::1]", "EXAMPLE.com.")
+            for good in ("example.com:8080", "[::1]:8080", "[2001:db8::1]", "EXAMPLE.com.",
+                         "[::]", "[::ffff:192.0.2.1]", "[fe80::1%25eth0]", "[v1.fe80]")
                 r = _raw_http(port, "GET / HTTP/1.1\r\nHost: $good\r\nConnection: close\r\n\r\n")
                 @test startswith(r, "HTTP/1.1 200")
             end

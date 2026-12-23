@@ -66,6 +66,17 @@ All notable changes to Mongoose.jl are documented here. The format is based on
   exact `getwsendpoint` result, so custom routers keep working unchanged.
 
 ### Fixed
+- **Response status validation (RFC 9110 §15)** — `Response` rejects status
+  codes outside `100..599` with `ArgumentError` (all constructors, including
+  transport rebuilds), preventing invalid 3-digit status lines.
+- **Strict IPv6/IP-literal authority validation (RFC 4291/3986)** — literal
+  IPv6 validation now checks group counts, single `::` compression, 1–4 hex
+  digits, optional IPv4 tail, zone IDs and IPvFuture (no relaxed parser);
+  malformed literals in `Host`/absolute-form targets answer `400`.
+- **HTTP/1.0 streaming (RFC 9112 §6.1)** — streams toward HTTP/1.0 requests
+  are close-delimited raw bytes with `Connection: close` and no
+  `Transfer-Encoding: chunked`; HTTP/1.1 streams keep chunked framing. The
+  protocol is tracked per connection and cleaned on close.
 - **RFC response/version/request-header conformance** — `204 No Content` and
   `304 Not Modified` bodies are stripped at the transport (RFC 9110 §15.4.5/
   §15.5.5); ETag `304` responses preserve the validator/cache headers a 200

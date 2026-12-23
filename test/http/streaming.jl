@@ -163,3 +163,31 @@ end
                        retry=false).status == 200
     end
 end
+
+@testset "HTTP/1.0 streaming is close-delimited (no chunked)" begin
+    s = App()
+    route!(s, :get, "/chunks") do req
+        StreamResponse(200, "text/plain") do w
+            write(w, "hello ")
+            write(w, "world")
+        end
+    end
+    with_server(s) do port
+        sock = Sockets.connect("127.0.0.1", port)
+        write(sock, "GET /chunks HTTP/1.0\r\n\r\n")
+        resp = String(read(sock))
+        close(sock)
+        @test startswith(resp, "HTTP/1.1 200")
+        @test !occursin("Transfer-Encoding", resp)
+        @test occursin("Connection: close", resp)
+        @test endswith(resp, "\r\n\r\nhello world")
+
+        sock2 = Sockets.connect("127.0.0.1", port)
+        write(sock2, "GET /chunks HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        resp2 = String(read(sock2))
+        close(sock2)
+        @test startswith(resp2, "HTTP/1.1 200")
+        @test occursin("Transfer-Encoding: chunked", resp2)
+        @test !endswith(resp2, "\r\n\r\nhello world")
+    end
+end

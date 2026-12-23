@@ -205,6 +205,137 @@ function _valid_reg_name(bytes, lo::Int, hi::Int)::Bool
     return true
 end
 
+@inline function _is_unreserved_byte(b::UInt8)::Bool
+    return (UInt8('0') <= b <= UInt8('9')) || (UInt8('A') <= b <= UInt8('Z')) ||
+           (UInt8('a') <= b <= UInt8('z')) || b == UInt8('-') ||
+           b == UInt8('.') || b == UInt8('_') || b == UInt8('~')
+end
+
+function _valid_ipv4_tail(bytes, lo::Int, hi::Int)::Bool
+    i = lo
+    for octet in 1:4
+        start = i
+        val = 0
+        digits = 0
+        while i <= hi
+            b = bytes[i]
+            (UInt8('0') <= b <= UInt8('9')) || break
+            digits += 1
+            digits > 3 && return false
+            val = val * 10 + Int(b - UInt8('0'))
+            i += 1
+        end
+        digits >= 1 || return false
+        (digits > 1 && bytes[start] == UInt8('0')) && return false
+        val <= 255 || return false
+        if octet < 4
+            (i <= hi && bytes[i] == UInt8('.')) || return false
+            i += 1
+        end
+    end
+    return i > hi
+end
+
+# Count 16-bit groups in one side of an IPv6 address, or -1 if malformed.
+function _valid_ipv6_side(bytes, lo::Int, hi::Int, allow_v4::Bool)::Int
+    lo > hi && return 0
+    count = 0
+    i = lo
+    while i <= hi
+        fstart = i
+        has_dot = false
+        while i <= hi && bytes[i] != UInt8(':')
+            bytes[i] == UInt8('.') && (has_dot = true)
+            i += 1
+        end
+        fend = i - 1
+        fend >= fstart || return -1
+        if has_dot
+            (allow_v4 && i > hi) || return -1
+            _valid_ipv4_tail(bytes, fstart, fend) || return -1
+            count += 2
+        else
+            (fend - fstart + 1) <= 4 || return -1
+            for k in fstart:fend
+                _is_hex_byte(bytes[k]) || return -1
+            end
+            count += 1
+        end
+        count > 8 && return -1
+        if i <= hi
+            i += 1  # consume ':'
+            i > hi && return -1
+        end
+    end
+    return count
+end
+
+# RFC 4291 IPv6 syntax: at most one "::" compressing ≥1 group, or 8 groups;
+# IPv4 tail only at the end; zone IDs handled separately.
+function _valid_ipv6_address(bytes, lo::Int, hi::Int)::Bool
+    lo <= hi || return false
+    comp = 0
+    i = lo
+    while i < hi
+        if bytes[i] == UInt8(':') && bytes[i + 1] == UInt8(':')
+            comp == 0 || return false
+            comp = i
+            i += 2
+        else
+            i += 1
+        end
+    end
+    if comp == 0
+        return _valid_ipv6_side(bytes, lo, hi, true) == 8
+    end
+    left = _valid_ipv6_side(bytes, lo, comp - 1, false)
+    left >= 0 || return false
+    right = _valid_ipv6_side(bytes, comp + 2, hi, true)
+    right >= 0 || return false
+    return left + right < 8
+end
+
+function _valid_zone_id(bytes, lo::Int, hi::Int)::Bool
+    lo <= hi || return false
+    bytes[lo] == UInt8('%') || return false
+    i = lo + 1
+    i <= hi || return false
+    if i + 1 <= hi && bytes[i] == UInt8('2') && bytes[i + 1] == UInt8('5')
+        i += 2
+    end
+    i <= hi || return false
+    while i <= hi
+        b = bytes[i]
+        if b == UInt8('%')
+            (i + 2 <= hi && _is_hex_byte(bytes[i + 1]) && _is_hex_byte(bytes[i + 2])) ||
+                return false
+            i += 3
+        elseif _is_unreserved_byte(b)
+            i += 1
+        else
+            return false
+        end
+    end
+    return true
+end
+
+function _valid_ipv6_literal(bytes, lo::Int, hi::Int)::Bool
+    pct = 0
+    i = lo
+    while i <= hi
+        if bytes[i] == UInt8('%')
+            pct = i
+            break
+        end
+        i += 1
+    end
+    if pct != 0
+        _valid_ipv6_address(bytes, lo, pct - 1) || return false
+        return _valid_zone_id(bytes, pct, hi)
+    end
+    return _valid_ipv6_address(bytes, lo, hi)
+end
+
 function _valid_ip_literal(bytes, lo::Int, hi::Int)::Bool
     lo <= hi || return false
     b0 = bytes[lo]
@@ -225,38 +356,7 @@ function _valid_ip_literal(bytes, lo::Int, hi::Int)::Bool
         end
         return i > rest
     end
-    has_colon = false
-    i = lo
-    while i <= hi
-        b = bytes[i]
-        if b == UInt8(':')
-            has_colon = true
-            i += 1
-        elseif _is_hex_byte(b) || b == UInt8('.')
-            i += 1
-        elseif b == UInt8('%')
-            # IPv6 zone id ([fe80::1%25eth0] or [fe80::1%eth0])
-            i += 1
-            i <= hi || return false
-            if i + 1 <= hi && bytes[i] == UInt8('2') && bytes[i + 1] == UInt8('5')
-                i += 2
-            end
-            zstart = i
-            while i <= hi
-                c = bytes[i]
-                ok = (UInt8('0') <= c <= UInt8('9')) || (UInt8('A') <= c <= UInt8('Z')) ||
-                     (UInt8('a') <= c <= UInt8('z')) || c == UInt8('-') ||
-                     c == UInt8('.') || c == UInt8('_') || c == UInt8('~')
-                ok || return false
-                i += 1
-            end
-            i > zstart || return false
-            break
-        else
-            return false
-        end
-    end
-    return has_colon
+    return _valid_ipv6_literal(bytes, lo, hi)
 end
 
 # RFC 9110 §7.2 / RFC 3986 authority: reg-name or IP-literal plus optional port.
@@ -343,6 +443,14 @@ function preprocess_http(server::AbstractServer, conn::MgConnection, ev_data::Pt
         send_http_response!(conn, Response(Plain, "505 HTTP Version Not Supported"; status=505), rid)
         mgjl_conn_close_after_send(conn)
         return nothing
+    end
+
+    # Track the request protocol for the streaming response path (HTTP/1.0 must
+    # not receive Transfer-Encoding: chunked; its streams are close-delimited).
+    if _is_http10(msg)
+        server.runtime.conn_http10[conn] = true
+    elseif haskey(server.runtime.conn_http10, conn)
+        delete!(server.runtime.conn_http10, conn)
     end
 
     # Header-size cap: complete-but-oversized headers get a clean 431 (the

@@ -111,16 +111,17 @@ send_ws_frame!(conn::MgConnection, msg::Message) = send_ws_frame!(conn, msg.data
 # --- Streaming support ---
 
 """
-    StreamWriter — chunked-encoding writer fed by a task, drained by the loop.
+    StreamWriter — streaming body writer fed by a task, drained by the loop.
 
     `write` enqueues the raw payload onto the stream's channel; the event loop
-    drains the channel and frames each chunk with `mg_http_write_chunk` on the
-    poll thread. Producers therefore never touch the connection directly, and a
+    drains the channel and frames each chunk with `mg_http_write_chunk`
+    (HTTP/1.1) or raw `mg_send` close-delimited bytes (HTTP/1.0) on the poll
+    thread. Producers therefore never touch the connection directly, and a
     slow producer only blocks its own task (bounded channel = natural
     backpressure), never the event loop.
 
-    `close`/EOF pushes a `nothing` sentinel; the loop then sends the terminal
-    zero-length chunk and closes once the socket has drained.
+    `close`/EOF pushes a `nothing` sentinel; the loop then terminates framing
+    (terminal chunk for chunked, close-after-send for HTTP/1.0).
 """
 mutable struct StreamWriter <: IO
     channel::Channel{Union{Vector{UInt8},Nothing}}
@@ -188,9 +189,16 @@ function send_stream_start!(server::AbstractServer, conn::MgConnection, start::K
     formatheaders(io, start.headers.data)
     get(start.headers, "date", nothing) === nothing &&
         print(io, "Date: ", _date_header_value(), "\r\n")
-    write(io, "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+    http10 = get(server.runtime.conn_http10, conn, false)
+    if http10
+        # RFC 9112 §6.1: never send Transfer-Encoding to an HTTP/1.0 request.
+        # The body is close-delimited raw bytes (`Connection: close`).
+        write(io, "Connection: close\r\n\r\n")
+    else
+        write(io, "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+    end
     mg_send(conn, take!(io))
-    server.runtime.streams[Int(conn)] = ActiveStream(start.chan, conn, false)
+    server.runtime.streams[Int(conn)] = ActiveStream(start.chan, conn, false, !http10)
     return nothing
 end
 
@@ -245,13 +253,19 @@ function drain_streams!(server::AbstractServer)
             cap > 0 && _send_buffered(st.conn) >= cap && break
             chunk = take!(chan)
             if chunk === nothing
-                # Terminal chunk: also clears mongoose's response state.
-                mg_http_write_chunk(st.conn, UInt8[])
+                if st.chunked
+                    # Terminal chunk: also clears mongoose's response state.
+                    mg_http_write_chunk(st.conn, UInt8[])
+                end
                 mgjl_conn_close_after_send(st.conn)
                 push!(done, id)
                 break
             end
-            mg_http_write_chunk(st.conn, chunk)
+            if st.chunked
+                mg_http_write_chunk(st.conn, chunk)
+            elseif !isempty(chunk)
+                mg_send(st.conn, chunk)
+            end
         end
     end
     for id in done

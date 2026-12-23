@@ -156,6 +156,7 @@ function init_server!(app::App)
     empty!(app.runtime.awaiting_headers)
     empty!(app.runtime.awaiting_body)
     empty!(app.runtime.conn_addr)
+    empty!(app.runtime.conn_http10)
 end
 
 # Executor-specific barriers: `App{R,E}` carries the concrete executor, so

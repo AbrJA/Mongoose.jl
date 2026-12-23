@@ -434,8 +434,11 @@ CL+TE smuggling is dropped, HEAD/204/304 responses carry no body (204/304
 bodies are stripped in Julia), repeated request field lines combine per RFC
 9110 §5.3 (`Cookie` with `; `, `Set-Cookie` separate), `compress()` honors
 `Accept-Encoding` qvalues/wildcards and merges `Vary`, ETag `304`s keep the
-required caching headers, and `Expect: 100-continue` is answered with
-`100 Continue` (RFC 9110 §10.1.1).
+required caching headers, `Response` status codes must be 100–599, strict
+IPv6/IPvFuture/zone authority validation runs for `Host` and absolute-form
+targets, HTTP/1.0 streaming responses are close-delimited without
+`Transfer-Encoding` (HTTP/1.1 stays chunked), and `Expect: 100-continue` is
+answered with `100 Continue` (RFC 9110 §10.1.1).
 Unsafe response header names/values or transport-framed headers
 (`Content-Length`/`Transfer-Encoding`) are rejected at `Response`
 construction and dropped at serialization as defense in depth.

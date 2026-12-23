@@ -12,8 +12,19 @@ end
 
 @testset "trap validation" begin
     app = App()
-    @test_throws ServerError trap(app, 99, Response(99, Pair{String,String}[], "bad"))
-    @test_throws ServerError trap(app, 600, Response(600, Pair{String,String}[], "bad"))
+    ok = Response(200, Pair{String,String}[], "ok")
+    @test_throws ServerError trap(app, 99, ok)
+    @test_throws ServerError trap(app, 600, ok)
+end
+
+@testset "Response status code validation" begin
+    @test Response(100, Pair{String,String}[], "").status == 100
+    @test Response(599, Pair{String,String}[], "").status == 599
+    for bad in (-1, 0, 99, 600, 1000)
+        @test_throws ArgumentError Response(bad, Pair{String,String}[], "x")
+        @test_throws ArgumentError Response(bad, "x")
+        @test_throws ArgumentError Response(Plain, "x"; status=bad)
+    end
 end
 
 

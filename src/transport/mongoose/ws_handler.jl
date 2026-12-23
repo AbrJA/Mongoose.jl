@@ -387,6 +387,7 @@ function on_connection_close(server::AbstractServer, conn::MgConnection, ::Ptr{C
     delete!(server.runtime.awaiting_body, conn)
     delete!(server.runtime.awaiting_headers, conn)
     delete!(server.runtime.conn_addr, conn)
+    delete!(server.runtime.conn_http10, conn)
     conn_id = lock(server.runtime.ws_lock) do
         id = get(server.runtime.ws_gen_ids, conn, 0)
         delete!(server.runtime.ws_gen_ids, conn)

@@ -9,10 +9,17 @@
 
     Headers are stored as a `Vector{Pair{String,String}}` and serialized
     to wire format only when sent. Middleware can inspect and modify headers
-    before they reach the client.
+    before they reach the client. The status code must be an HTTP status in
+    `100..599` (other values throw `ArgumentError`).
 """
 @inline _validated_response_headers(h::Headers)::Headers =
     (_validate_response_headers(h.data); h)
+
+@inline function _check_status(status::Int)::Int
+    (100 <= status <= 599) ||
+        throw(ArgumentError("HTTP status code must be in 100..599, got $status"))
+    return status
+end
 
 @inline function _validated_content_type(ct::String)::String
     _valid_response_value(ct) ||
@@ -26,9 +33,9 @@ struct Response
     body::Union{String,Vector{UInt8}}
 
     Response(status::Int, headers::Headers, body::AbstractString) =
-        new(status, _validated_response_headers(headers), String(body))
+        new(_check_status(status), _validated_response_headers(headers), String(body))
     Response(status::Int, headers::Headers, body::AbstractVector{UInt8}) =
-        new(status, _validated_response_headers(headers), Vector{UInt8}(body))
+        new(_check_status(status), _validated_response_headers(headers), Vector{UInt8}(body))
     Response(status::Int, headers::Vector{Pair{String,String}}, body::AbstractString) =
         Response(status, Headers(headers), String(body))
     Response(status::Int, headers::Vector{Pair{String,String}}, body::AbstractVector{UInt8}) =
@@ -37,9 +44,9 @@ struct Response
     # Internal-only: transport rebuilds of an existing response (Connection echo,
     # X-Request-Id, HEAD strip). Serialization skips invalid fields anyway.
     Response(::Val{:unchecked}, status::Int, headers::Headers, body::AbstractString) =
-        new(status, headers, String(body))
+        new(_check_status(status), headers, String(body))
     Response(::Val{:unchecked}, status::Int, headers::Headers, body::AbstractVector{UInt8}) =
-        new(status, headers, Vector{UInt8}(body))
+        new(_check_status(status), headers, Vector{UInt8}(body))
 end
 
 @inline _unchecked_response(status::Int, headers::Headers, body)::Response =
