@@ -263,18 +263,13 @@ A capture that fails to parse is "no WS match" — the request falls through to
 the HTTP pipeline (404). `@routes` blocks accept parametric `ws(...)` paths
 too, with the same typed params and full AOT/trim support.
 
-**WebSocket handshakes run through the middleware pipeline**, so
+WebSocket handshakes run through the middleware pipeline, so
 `use(app, bearer(...))`, `apikey`, `ratelimit`, `logger`, and path-scoped
-`use(app, mw; paths=["/ws"])` protect WS endpoints exactly like HTTP. A
-short-circuiting response (401/403/429) aborts the upgrade; `on_open`
-receives the same request (with DI services). Keep handshake middleware fast
-— it runs on the event-loop thread.
-
-In async mode, slow WS readers are protected: unsent pushes beyond
-`send_buffer_bytes` (default 1 MiB) are dropped (counted by
-`mongoose_ws_frames_dropped`), not buffered. Unmasked client frames are
-tolerated (Mongoose's parser does not enforce RFC 6455 §5.1 masking; browsers
-always mask).
+`use(app, mw; paths=["/ws"])` protect WS endpoints like HTTP; short-circuit
+responses (401/403/429) abort the upgrade (keep handshake middleware fast).
+In async mode, pushes beyond `send_buffer_bytes` are dropped (counted by
+`mongoose_ws_frames_dropped`); unmasked client frames are tolerated
+(Mongoose does not enforce RFC 6455 masking).
 
 ```julia
 route!(app, :get, "/events") do req
@@ -444,32 +439,17 @@ Mongoose.length(::MyRouter) = 0
 
 ## RFC conformance & known limitations
 
-Wire-level checks live in `test/http/rfc.jl`. Enforced in Julia:
+Wire-level checks live in `test/http/rfc.jl` (details in `CHANGELOG.md`).
+Enforced in Julia: strict `Host`/authority and HTTP version (`400`/`505`),
+`OPTIONS *`/`Allow`/`501`, `Date`/`WWW-Authenticate`/close echo, header
+injection + status validation, combined request headers, ETag `304`, `Vary`/
+`Accept-Encoding`, bodyless `HEAD`/`204`/`304`, HTTP/1.0 close-delimited
+streams, `100 Continue`, auto-`HEAD`, and WS handshake/frame checks.
 
-- **HTTP**: strict `Host`/authority validation (incl. IPv6/IPvFuture) and
-  `400`/close on malformed `Host` or unsupported HTTP versions (`505`);
-  absolute-form targets use their authority; `OPTIONS *`, `405 Allow`
-  (HEAD-aware), `501` unknown methods, `Date` on every response, `401`
-  `WWW-Authenticate`, `Connection: close` echo, and CL+TE smuggling drop.
-- **Response/request semantics**: `Response` status `100..599`; response
-  headers reject/drop CR/LF/CTLs and `Content-Length`/`Transfer-Encoding`;
-  repeated request headers combine (`Cookie` with `; `, `Set-Cookie`
-  separate); ETag `304` keeps caching headers; `Accept-Encoding`
-  qvalues/wildcards merge `Vary`; `HEAD`/`204`/`304` bodies are suppressed;
-  HTTP/1.0 streams are close-delimited (HTTP/1.1 chunked);
-  `Expect: 100-continue` gets `100 Continue`.
-- **Routing/WS**: `GET` routes answer `HEAD` (explicit `head!` wins);
-  WS handshakes run through middleware (`use(app, bearer(...))`, `apikey`,
-  …), ordered per connection by default (`ws_ordered=true`), require
-  version 13/key (400/426), and validate RSV/control/size/UTF-8 frames.
-
-Known limitations (C library / JLL backlog):
-
-- `Content-Length` is emitted on `204`/`304`/HEAD responses (RFC 9110 §8.6).
-- Malformed framing (duplicate/invalid CL, unknown TE) and duplicate
-  `Connection` lines are closed silently by C instead of `400`/`501`.
-- HTTP/1.1 only, TLS 1.3 only; WS masking/fragmentation/close reassembly is
-  delegated to C, and subprotocols are not implemented.
+Known limitations (C/JLL backlog): `Content-Length` on `204`/`304`/HEAD;
+malformed framing and duplicate `Connection` lines closed silently by C
+instead of `400`/`501`; HTTP/1.1 and TLS 1.3 only; WS masking/fragmentation/
+close reassembly delegated to C, no subprotocol negotiation.
 
 ## License
 
