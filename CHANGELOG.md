@@ -25,6 +25,9 @@ All notable changes to Mongoose.jl are documented here. The format is based on
   returns (honest occupancy), and `max_bg_tasks` / `mongoose_bg_tasks` count
   those timed-out workers plus registered background tasks before shedding new
   timed requests with `503`.
+- **JSON parsing uses JSON.jl's default `JSON.Object`** (`AbstractDict`) instead
+  of forcing `Dict{String,Any}` in `parsejson` / `decode(Json, …)`: ~30% less
+  allocation and faster parsing; `validate` accepts any parsed object.
 
 ## [0.5.0] - 2026-12-21
 

@@ -180,7 +180,7 @@ end
 
 ```julia
 body(req)                  # raw body
-parsejson(req)             # JSON → Dict/Array/...
+parsejson(req)             # JSON object (AbstractDict) / array/...
 parseform(req)             # urlencoded body → Dict
 parsemultipart(req)        # multipart body → Dict/MultipartFile
 parsemultipart_parts(req)  # ordered parts Vector{Pair}, duplicates preserved

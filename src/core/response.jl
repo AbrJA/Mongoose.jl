@@ -204,7 +204,9 @@ end
     parsejson(req) → Any
 
 Parse the request body as JSON. Throws `BadRequestError` (400) on malformed
-JSON so the pipeline answers 400 instead of falling through to a 500.
+JSON so the pipeline answers 400 instead of falling through to a 500. JSON
+objects use JSON.jl's default `JSON.Object` (`AbstractDict`); arrays are
+`Vector`.
 """
 function parsejson(req::Request)
     return try

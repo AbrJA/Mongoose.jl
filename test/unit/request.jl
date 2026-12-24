@@ -263,6 +263,7 @@ end
             Headers(["content-type" => "application/json"]),
             """{"hello":"world"}""")
         data = parsejson(req)
+        @test data isa AbstractDict
         @test data["hello"] == "world"
     end
 

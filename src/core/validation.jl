@@ -99,18 +99,18 @@ function _validate_body(req::Request, ::Type{T})::T where {T}
         throw(ValidationError("Invalid JSON: $(sprint(showerror, e))"))
     end
 
-    data isa Dict || throw(ValidationError("Expected JSON object, got $(typeof(data))"))
+    data isa AbstractDict || throw(ValidationError("Expected JSON object, got $(typeof(data))"))
 
     return _construct_from_dict(T, data)
 end
 
 """
-    _construct_from_dict(T, data::Dict) → T
+    _construct_from_dict(T, data::AbstractDict) → T
 
-Attempt to construct type T from a parsed JSON Dict.
+Attempt to construct type T from a parsed JSON object.
 Supports types with keyword constructors or positional constructors matching fieldnames.
 """
-function _construct_from_dict(::Type{T}, data::Dict)::T where {T}
+function _construct_from_dict(::Type{T}, data::AbstractDict)::T where {T}
     fields = fieldnames(T)
     types = fieldtypes(T)
     args = Any[]

@@ -158,7 +158,7 @@ route!(router, :get, "/users/:id::Int", (req, id) ->
 
 # Parse JSON request body with json()
 route!(router, :post, "/users", req -> begin
-    data = parsejson(req)  # returns Dict/Array from JSON
+    data = parsejson(req)  # JSON object (AbstractDict) / array
     json(Dict("created" => data["name"]); status=201)
 end)
 
