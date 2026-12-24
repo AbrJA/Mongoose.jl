@@ -6,6 +6,9 @@ mutable struct AsyncExecutor <: AbstractExecutor
     replies::Channel{Kernel.Tagged{Kernel.ReplyPayload}}
     inflight::Threads.Atomic{Int}
     stopping::Threads.Atomic{Bool}
+    wake_mgr::Ptr{Cvoid}
+    wake_target::Culong
+    wake_pending::Threads.Atomic{Bool}
 end
 
 @doc """
@@ -27,7 +30,8 @@ function AsyncExecutor(workers::Int, queue_size::Int)
     return AsyncExecutor(workers, queue_size, Task[],
         Channel{Function}(queue_size),
         Channel{Kernel.Tagged{Kernel.ReplyPayload}}(queue_size),
-        Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false))
+        Threads.Atomic{Int}(0), Threads.Atomic{Bool}(false),
+        C_NULL, Culong(0), Threads.Atomic{Bool}(false))
 end
 
 AsyncExecutor(workers::Integer; queue_size::Integer=1024) =
@@ -42,11 +46,26 @@ function init_executor!(exec::AsyncExecutor)
     exec.calls = Channel{Function}(exec.queue_size)
     exec.replies = Channel{Kernel.Tagged{Kernel.ReplyPayload}}(exec.queue_size)
     exec.stopping[] = false
+    exec.wake_mgr = C_NULL
+    exec.wake_target = Culong(0)
+    exec.wake_pending[] = false
     empty!(exec.worker_tasks)
     return exec
 end
 
-function start!(exec::AsyncExecutor, app)
+function start!(exec::AsyncExecutor, app::AbstractServer)
+    exec.wake_mgr = app.runtime.manager.ptr
+    exec.wake_target = app.runtime.wake_id
+    exec.wake_pending[] = false
+    spawn_workers!(exec)
+    return exec
+end
+
+# Standalone executor (unit tests): no manager to wake.
+function start!(exec::AsyncExecutor, ::Nothing)
+    exec.wake_mgr = C_NULL
+    exec.wake_target = Culong(0)
+    exec.wake_pending[] = false
     spawn_workers!(exec)
     return exec
 end
@@ -68,6 +87,11 @@ task keeps running, as before) instead of hanging shutdown forever.
 """
 function stop!(exec::AsyncExecutor; timeout::Real=5.0)
     exec.stopping[] = true
+    # Disable wakeup before teardown: a worker abandoned after `timeout` must
+    # not touch a manager that shutdown! may free once stop! returns.
+    exec.wake_mgr = C_NULL
+    exec.wake_target = Culong(0)
+    exec.wake_pending[] = false
     close(exec.calls)
     deadline = time() + timeout
     while time() < deadline
@@ -88,6 +112,25 @@ end
 
 haspending(exec::AsyncExecutor) =
     isready(exec.calls) || isready(exec.replies) || exec.inflight[] > 0
+
+# --- Cross-thread poll wakeup (mg_wakeup) ---
+
+# One const byte; mg_wakeup() requires a non-null payload buffer only when
+# len > 0 (we send one byte so the packet is always [8-byte id, 1-byte data]).
+const _WAKEUP_PAYLOAD = UInt8[0]
+
+@inline function _signal_wakeup!(exec::AsyncExecutor)
+    exec.stopping[] && return nothing
+    mgr = exec.wake_mgr
+    target = exec.wake_target
+    (mgr == C_NULL || target == 0) && return nothing
+    # Coalesce bursts: only the first producer between poll iterations sends
+    # a datagram; the event loop clears the flag right after mg_mgr_poll.
+    Threads.atomic_xchg!(exec.wake_pending, true) === false || return nothing
+    ok = mg_wakeup(mgr, target, pointer(_WAKEUP_PAYLOAD), 1)
+    ok || (exec.wake_pending[] = false)
+    return nothing
+end
 
 # --- Submission ---
 
@@ -113,7 +156,10 @@ function worker_loop(exec::AsyncExecutor)
             # `invokelatest` lets them run jobs submitted later.
             reply = Base.invokelatest(job)
             reply === nothing && continue
-            isopen(exec.replies) && put!(exec.replies, reply)
+            if isopen(exec.replies)
+                put!(exec.replies, reply)
+                _signal_wakeup!(exec)
+            end
         catch e
             # A failing job must not kill the worker (and thus the pool).
             e isa InvalidStateException ||
@@ -148,6 +194,11 @@ function init_server!(app::App)
     app.runtime.manager = Manager()
     _init_executor!(app.executor)
     empty!(app.runtime.connections)
+    empty!(app.runtime.timed)
+    empty!(app.runtime.timed_order)
+    app.runtime.timed_head = 1
+    empty!(app.runtime.runaway_ids)
+    app.runtime.runaways[] = 0
     empty!(app.runtime.streams)
     empty!(app.runtime.ws_clients)
     empty!(app.runtime.ws_gen_ids)
@@ -157,6 +208,8 @@ function init_server!(app::App)
     empty!(app.runtime.awaiting_body)
     empty!(app.runtime.conn_addr)
     empty!(app.runtime.conn_http10)
+    app.runtime.wake_id = Culong(0)
+    app.runtime.wakeups[] = 0
 end
 
 # Executor-specific barriers: `App{R,E}` carries the concrete executor, so
@@ -168,9 +221,123 @@ haspending(app::App) = _haspending(app.executor, app)
 _haspending(::SyncExecutor, app::App) = !isempty(app.runtime.streams)
 _haspending(exec::AsyncExecutor, app::App) = haspending(exec) || !isempty(app.runtime.streams)
 
+# --- Per-request timeouts (poll-loop deadlines) ---
+
+# Deadlines are registered in poll-thread order; with a fixed
+# `request_timeout_ms` this insertion order is non-decreasing in deadline, so
+# a lazy-head vector suffices instead of a heap or an O(pending) scan per poll.
+function _register_timeout!(server::AbstractServer, id::Int, conn::MgConnection,
+                            req::Request, timeout_ms::Int)
+    deadline = time_ns() + UInt64(timeout_ms) * UInt64(1_000_000)
+    server.runtime.timed[id] = TimedRequest(deadline, conn, req)
+    push!(server.runtime.timed_order, (deadline, id))
+    return nothing
+end
+
+function _next_deadline_ns(server::AbstractServer)::UInt64
+    timed = server.runtime.timed
+    isempty(timed) && return typemax(UInt64)
+    order = server.runtime.timed_order
+    head = server.runtime.timed_head
+    n = length(order)
+    while head <= n && !haskey(timed, order[head][2])
+        head += 1
+    end
+    if head > n
+        empty!(order)
+        server.runtime.timed_head = 1
+        return typemax(UInt64)
+    end
+    if head > 1024 && head * 2 > n
+        w = 0
+        @inbounds for i in head:n
+            e = order[i]
+            if haskey(timed, e[2])
+                w += 1
+                order[w] = e
+            end
+        end
+        resize!(order, w)
+        head = 1
+    end
+    server.runtime.timed_head = head
+    return order[head][1]
+end
+
+function _async_poll_timeout_ms(server::AbstractServer)::Int
+    base = server.config.poll_timeout_ms
+    isempty(server.runtime.timed) && return base
+    dn = _next_deadline_ns(server)
+    dn == typemax(UInt64) && return base
+    now = time_ns()
+    dn <= now && return 0
+    rem_ms = cld(dn - now, UInt64(1_000_000))
+    rem_ms >= UInt64(base) && return base
+    return Int(rem_ms)
+end
+
+function _expire_request!(server::AbstractServer, id::Int, pending::TimedRequest)::Bool
+    conns = server.runtime.connections
+    conn = get(conns, id, nothing)
+    bound = conn !== nothing && conn == pending.conn
+    bound && delete!(conns, id)
+    # The worker is still inside the handler: count it until its late reply
+    # arrives (discarded by id) so max_bg_tasks still reflects real occupancy.
+    push!(server.runtime.runaway_ids, id)
+    Threads.atomic_add!(server.runtime.runaways, 1)
+    req = pending.req
+    @log_warn "Request timeout uri=$(req.uri)"
+    bound || return false
+    resp = errorresponse(server, req, 504)
+    rid = _resolve_rid(req, server)
+    echo = _close_echo_flag(resp, req)
+    send_http_response!(conn, resp, rid, echo)
+    (_response_wants_close(resp) || echo) && mgjl_conn_close_after_send(conn)
+    return true
+end
+
+function expire_timeouts!(server::AbstractServer)::Bool
+    timed = server.runtime.timed
+    isempty(timed) && return false
+    order = server.runtime.timed_order
+    head = server.runtime.timed_head
+    n = length(order)
+    now = time_ns()
+    did_send = false
+    while head <= n
+        deadline, id = order[head]
+        deadline > now && break
+        head += 1
+        pending = pop!(timed, id, nothing)
+        pending === nothing && continue
+        _expire_request!(server, id, pending) && (did_send = true)
+    end
+    server.runtime.timed_head = head
+    if head > n
+        empty!(order)
+        server.runtime.timed_head = 1
+    elseif head > 1024 && head * 2 > n
+        w = 0
+        @inbounds for i in head:n
+            e = order[i]
+            if haskey(timed, e[2])
+                w += 1
+                order[w] = e
+            end
+        end
+        resize!(order, w)
+        server.runtime.timed_head = 1
+    end
+    return did_send
+end
+
 function drain_poll!(app::App)
     mg_mgr_poll(app.runtime.manager.ptr, 10)
-    dispatch_replies!(app)
+    app.executor isa AsyncExecutor &&
+        Threads.atomic_xchg!(app.executor.wake_pending, false)
+    did_send = dispatch_replies!(app)
+    expire_timeouts!(app) && (did_send = true)
+    did_send && mg_mgr_poll(app.runtime.manager.ptr, 0)
     # The event loop may already have exited during shutdown; drain streams
     # here too so `drain!` can actually finish them (poll-thread only).
     drain_streams!(app)
@@ -185,6 +352,7 @@ _dispatch_replies!(::SyncExecutor, app::App)::Bool = false
     isopen(exec.replies) || return false
     Base.n_avail(exec.replies) < exec.queue_size || return false
     put!(exec.replies, reply)
+    _signal_wakeup!(exec)
     return true
 end
 
@@ -206,37 +374,56 @@ function _send_ws_message!(app::App, conn::MgConnection, payload::Message)::Bool
 end
 
 function _dispatch_replies!(exec::AsyncExecutor, app::App)::Bool
-    did_ws = false
+    did_send = false
     while isopen(exec.replies) && isready(exec.replies)
         reply = try take!(exec.replies) catch e; e isa InvalidStateException && break; rethrow(e) end
+        if app.config.request_timeout_ms > 0
+            delete!(app.runtime.timed, reply.id)
+            if reply.id in app.runtime.runaway_ids
+                delete!(app.runtime.runaway_ids, reply.id)
+                Threads.atomic_sub!(app.runtime.runaways, 1)
+            end
+        end
         conn = get(app.runtime.connections, reply.id, nothing)
         if conn === nothing
-            # Connection gone: release ordered state should it still exist.
-            reply.payload isa Kernel.WSOrderedReply && _ws_finish_message!(app, reply.id)
+            # Connection gone (or request timed out): drop the late reply by
+            # monotonic id and release any collection state it owned.
+            if reply.payload isa Kernel.StreamStart
+                close(reply.payload.chan)
+            elseif reply.payload isa Kernel.WSOrderedReply
+                _ws_finish_message!(app, reply.id)
+            end
             continue
         end
         if reply.payload isa Response
             send_http_response!(conn, reply.payload)
             _response_wants_close(reply.payload) && mgjl_conn_close_after_send(conn)
             delete!(app.runtime.connections, reply.id)
+            did_send = true
         elseif reply.payload isa Kernel.HTTPReply
             hp = reply.payload
             send_http_response!(conn, hp.response, hp.rid, hp.close)
             hp.close && mgjl_conn_close_after_send(conn)
             delete!(app.runtime.connections, reply.id)
+            did_send = true
         elseif reply.payload isa Kernel.StreamStart
-            try send_stream_start!(app, conn, reply.payload) catch e; @log_error "Stream error" e catch_backtrace() end
+            try
+                send_stream_start!(app, conn, reply.payload)
+                did_send = true
+            catch e
+                @log_error "Stream error" e catch_backtrace()
+            end
             delete!(app.runtime.connections, reply.id)
         elseif reply.payload isa Kernel.WSOrderedReply
             msg = reply.payload.reply
             if msg !== nothing
-                _send_ws_message!(app, conn, msg) && (did_ws = true)
+                _send_ws_message!(app, conn, msg) && (did_send = true)
             end
             # Reply is on the wire before the next queued message is released.
             _ws_finish_message!(app, reply.id)
         else  # Message (WebSocket, unordered dispatch)
-            _send_ws_message!(app, conn, reply.payload) && (did_ws = true)
+            _send_ws_message!(app, conn, reply.payload) && (did_send = true)
         end
     end
-    return did_ws
+    return did_send
 end

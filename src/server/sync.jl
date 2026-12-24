@@ -34,10 +34,13 @@ function _event_loop_async(app::App)
     last_sweep = time()
     last_health = time()
     while app.runtime.running[]
-        mg_mgr_poll(app.runtime.manager.ptr, app.config.poll_timeout_ms)
-
-        did_ws = dispatch_replies!(app)
-        did_ws && mg_mgr_poll(app.runtime.manager.ptr, 1)
+        mg_mgr_poll(app.runtime.manager.ptr, _async_poll_timeout_ms(app))
+        # Clear before draining so a producer that enqueues a reply after the
+        # drain starts is allowed to send a fresh wakeup datagram (no lost wake).
+        Threads.atomic_xchg!(exec.wake_pending, false)
+        did_send = dispatch_replies!(app)
+        expire_timeouts!(app) && (did_send = true)
+        did_send && mg_mgr_poll(app.runtime.manager.ptr, 0)
         drain_streams!(app)
 
         now = time()

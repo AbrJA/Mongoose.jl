@@ -13,6 +13,7 @@ const MG_EV_HTTP_MSG = Cint(11)     # Full HTTP message received
 const MG_EV_WS_OPEN = Cint(12)     # WebSocket connection opened
 const MG_EV_WS_MSG = Cint(13)      # WebSocket message received
 const MG_EV_WS_CTL = Cint(14)      # WebSocket control frame
+const MG_EV_WAKEUP = Cint(19)      # mg_wakeup() data received by a connection
 
 # Mongoose Log Levels
 const MG_LL_NONE = Cint(0)

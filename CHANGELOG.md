@@ -10,6 +10,22 @@ All notable changes to Mongoose.jl are documented here. The format is based on
 > gates: main suite, wire-level acceptance suite, Aqua + JET baseline, and a
 > green docs build.
 
+## [Unreleased]
+
+### Changed
+- **Async replies wake the event loop immediately** via `mg_wakeup` (one
+  coalesced datagram per batch) and are flushed with a zero-timeout poll, so a
+  worker reply no longer waits for `poll_timeout_ms`; worker sizing guidance
+  now starts CPU-bound pools at `max(1, Threads.nthreads() - 1)` to leave
+  headroom for the poll loop.
+- **Per-request timeouts run on poll-loop deadlines** (`request_timeout_ms`)
+  instead of spawning a task and polling `timedwait(..., pollint=2ms)` per
+  request. On expiry the poll loop answers `504` and discards the late worker
+  reply by monotonic connection id; the handler keeps its worker until it
+  returns (honest occupancy), and `max_bg_tasks` / `mongoose_bg_tasks` count
+  those timed-out workers plus registered background tasks before shedding new
+  timed requests with `503`.
+
 ## [0.5.0] - 2026-12-21
 
 ### Added

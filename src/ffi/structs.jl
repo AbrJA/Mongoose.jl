@@ -56,3 +56,30 @@ function MgWsMessage(ev_data::Ptr{Cvoid})
     ev_data == C_NULL && throw(ServerError("ev_data for WS message is NULL"))
     return unsafe_load(Ptr{MgWsMessage}(ev_data))
 end
+
+# --- Pinned mg_connection prefix (read-only id access) ---
+# Mongoose 7.23 has no public C accessor for `struct mg_connection.id`, but
+# mg_wakeup() targets a connection by that id. The prefix below mirrors
+# mongoose.h layout up to `id` (next, mgr, loc, rem, fd, id); Mongoose.jl
+# never reads any later field. Validated by the async wakeup latency tests;
+# disabled on 32-bit builds where the layout differs.
+struct MgAddr
+    addr::NTuple{2,UInt64}   # union { uint8_t ip[16]; ... }, 16-byte aligned block
+    port::UInt16
+    scope_id::UInt8
+    is_ip6::Bool
+end
+
+struct MgConnectionHead
+    next::Ptr{Cvoid}
+    mgr::Ptr{Cvoid}
+    loc::MgAddr
+    rem::MgAddr
+    fd::Ptr{Cvoid}
+    id::Culong
+end
+
+@inline function mg_connection_id(conn::MgConnection)::Culong
+    (conn == C_NULL || Sys.WORD_SIZE != 64) && return Culong(0)
+    return unsafe_load(Ptr{Culong}(Ptr{UInt8}(conn) + fieldoffset(MgConnectionHead, :id)))
+end

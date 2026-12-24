@@ -64,6 +64,23 @@ using Sockets
         end
     end
 
+    @testset "Async poll wakeup (mg_wakeup)" begin
+        s = App(1)
+        route!(s, :get, "/") do req; text("ok") end
+        with_server(s) do port
+            @test s.runtime.wake_id != 0
+            before = s.runtime.wakeups[]
+            # Two calls before the loop drains: the atomic pending flag coalesces
+            # them into a single datagram (one MG_EV_WAKEUP event).
+            Mongoose._signal_wakeup!(s.executor)
+            Mongoose._signal_wakeup!(s.executor)
+            @test wait_until(timeout=5.0) do
+                s.runtime.wakeups[] > before
+            end
+            @test s.runtime.wakeups[] == before + 1
+        end
+    end
+
     @testset "Async App concurrent requests" begin
         s = App(4)
         route!(s, :get, "/slow") do req
@@ -253,34 +270,93 @@ end
     route!(app, :get, "/ping") do req; text("pong") end
 
     with_server(app) do port
-        # Two handlers time out (504) and become tracked runaways.
+        # Two handlers time out (504) and keep their workers occupied.
         for _ in 1:2
             r = HTTP.get("http://127.0.0.1:$port/hang"; status_exception=false,
                          retry=false, read_idle_timeout=5)
             @test r.status == 504
         end
         @test wait_until(timeout=5.0) do
-            lock(app.runtime.bg_lock) do
-                length(app.runtime.bg_tasks) >= 2
-            end
+            app.runtime.runaways[] >= 2
         end
+        @test app.executor.inflight[] == 2
+        @test isempty(app.runtime.bg_tasks)
 
         # Budget exhausted: further timed requests are shed with 503.
         r = HTTP.get("http://127.0.0.1:$port/ping"; status_exception=false, retry=false)
         @test r.status == 503
         @test HTTP.header(r, "Retry-After") == "1"
 
-        # Release the runaways; pruning restores normal service.
+        # Release the runaways; their late replies are discarded and service resumes.
         put!(gate, nothing)
         put!(gate, nothing)
         @test wait_until(timeout=6.0) do
-            lock(app.runtime.bg_lock) do
-                all(istaskdone, app.runtime.bg_tasks)
-            end
+            app.runtime.runaways[] == 0 && app.executor.inflight[] == 0
         end
         r2 = HTTP.get("http://127.0.0.1:$port/ping"; status_exception=false, retry=false)
         @test r2.status == 200
     end
+end
+
+@testset "timed-out late replies are discarded on a reused connection" begin
+    app = App(2; request_timeout_ms=100)
+    route!(app, :get, "/slow") do req
+        sleep(0.3)
+        text("late")
+    end
+    route!(app, :get, "/fast") do req; text("fast") end
+
+    with_server(app) do port
+        read_response = function(sock)
+            head = readuntil(sock, "\r\n\r\n")
+            m = match(r"content-length: (\d+)"i, head)
+            len = m === nothing ? 0 : parse(Int, m.captures[1])
+            body = len > 0 ? String(read(sock, len)) : ""
+            return String(head), body
+        end
+        sock = Sockets.connect("127.0.0.1", port)
+        try
+            write(sock, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+            head1, body1 = read_response(sock)
+            @test contains(head1, " 504 ")
+            @test contains(body1, "504")
+
+            # Same keep-alive connection is served by the second worker while
+            # the timed-out handler is still sleeping.
+            write(sock, "GET /fast HTTP/1.1\r\nHost: x\r\n\r\n")
+            head2, body2 = read_response(sock)
+            @test contains(head2, " 200 ")
+            @test body2 == "fast"
+
+            @test wait_until(timeout=5.0) do
+                app.runtime.runaways[] == 0 && app.executor.inflight[] == 0
+            end
+            sleep(0.05)
+            write(sock, "GET /fast HTTP/1.1\r\nHost: x\r\n\r\n")
+            head3, body3 = read_response(sock)
+            @test contains(head3, " 200 ")
+            @test body3 == "fast"        # no stray late-reply bytes on the wire
+        finally
+            close(sock)
+        end
+    end
+end
+
+@testset "timeout deadline bounds the poll wait" begin
+    app = App(1; request_timeout_ms=100, poll_timeout_ms=5000)
+    route!(app, :get, "/") do req; text("ok") end
+    req = Request(:get, "/", Dict{String,String}(), Pair{String,String}[], "")
+    Mongoose._register_timeout!(app, 1, C_NULL, req, 40)
+    @test 0 <= Mongoose._async_poll_timeout_ms(app) <= 40
+    # Completed requests leave stale order entries; they must not pin the wait.
+    Mongoose._register_timeout!(app, 2, C_NULL, req, 40)
+    delete!(app.runtime.timed, 1)
+    t = Mongoose._async_poll_timeout_ms(app)
+    @test 0 <= t <= 40
+    empty!(app.runtime.timed)
+    empty!(app.runtime.timed_order)
+    app.runtime.timed_head = 1
+    @test Mongoose._async_poll_timeout_ms(app) == 5000
 end
 
 @testset "IPv6 host binding" begin

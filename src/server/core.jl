@@ -127,6 +127,7 @@ struct ServerConfig
             throw(ServerError("ws_max_frame_bytes must be <= $C_RECV_CEILING_BYTES bytes"))
         poll_timeout_ms >= 0 || throw(ServerError("poll_timeout_ms must be >= 0"))
         drain_timeout_ms >= 0 || throw(ServerError("drain_timeout_ms must be >= 0"))
+        request_timeout_ms >= 0 || throw(ServerError("request_timeout_ms must be >= 0"))
         header_timeout_ms >= 0 || throw(ServerError("header_timeout_ms must be >= 0"))
         body_timeout_ms >= 0 || throw(ServerError("body_timeout_ms must be >= 0"))
         max_header_bytes >= 0 || throw(ServerError("max_header_bytes must be >= 0"))
@@ -151,6 +152,20 @@ end
 # --- App — unified server type ---
 
 """
+    TimedRequest — poll-loop deadline state for one in-flight async request.
+
+    The worker owns execution; the poll thread only checks `deadline_ns` and
+    sends `504` if it expires. `req` supplies the timeout error page / close
+    echo; the monotonic connection id in `connections` prevents a late reply
+    from touching a reused or closed connection.
+"""
+struct TimedRequest
+    deadline_ns::UInt64
+    conn::MgConnection
+    req::Request
+end
+
+"""
     RunState — per-instance mutable runtime, owned by App.
 
     Everything that changes while the server runs lives here: connection
@@ -172,6 +187,11 @@ mutable struct RunState
     id_seq::Threads.Atomic{UInt64}       # X-Request-Id sequence
     conn_seq::Threads.Atomic{UInt64}     # Connection id sequence (HTTP async + WS)
     connections::Dict{Int,MgConnection}  # Transport-side in-flight (async): id → conn
+    timed::Dict{Int,TimedRequest}        # Active timed HTTP requests (poll thread)
+    timed_order::Vector{Tuple{UInt64,Int}}  # Insertion order; deadlines non-decreasing
+    timed_head::Int                      # First live/stale entry in timed_order
+    runaway_ids::Set{Int}                # Timed-out ids whose worker reply is pending
+    runaways::Threads.Atomic{Int}        # Count of timed-out handlers still in workers
     streams::Dict{Int,ActiveStream}      # Streaming responses drained by the loop
     conn_times::Dict{Ptr{Cvoid},Float64} # accept time per open connection (poll thread)
     awaiting_headers::Dict{Ptr{Cvoid},Float64}  # conns without complete headers yet
@@ -181,16 +201,20 @@ mutable struct RunState
     ws_dropped::Threads.Atomic{UInt64}   # WS pushes dropped (queue full / send cap)
     bg_tasks::Vector{Task}
     bg_lock::Threads.SpinLock            # guards bg_tasks (workers push)
+    wake_id::Culong                      # listener id for mg_wakeup() (0 = disabled)
+    wakeups::Threads.Atomic{UInt64}      # MG_EV_WAKEUP events delivered
     cb_root::Union{Nothing,Base.CFunction}  # roots the per-server C callback closure
 end
 
 RunState() = RunState(Threads.Atomic{Bool}(false), nothing, nothing, Manager(empty=true), nothing,
     Dict{Int,Kernel.WSConn}(), Dict{Ptr{Cvoid},Int}(), Dict{Int,Kernel.WSPending}(), Threads.SpinLock(),
     Threads.Atomic{UInt64}(0), Threads.Atomic{UInt64}(0),
-    Dict{Int,MgConnection}(), Dict{Int,ActiveStream}(),
+    Dict{Int,MgConnection}(), Dict{Int,TimedRequest}(),
+    Tuple{UInt64,Int}[], 1, Set{Int}(), Threads.Atomic{Int}(0),
+    Dict{Int,ActiveStream}(),
     Dict{Ptr{Cvoid},Float64}(), Dict{Ptr{Cvoid},Float64}(), Dict{Ptr{Cvoid},Float64}(),
     Dict{Ptr{Cvoid},String}(), Dict{Ptr{Cvoid},Bool}(),
-    Threads.Atomic{UInt64}(0), Task[], Threads.SpinLock(), nothing)
+    Threads.Atomic{UInt64}(0), Task[], Threads.SpinLock(), Culong(0), Threads.Atomic{UInt64}(0), nothing)
 
 # --- Background task tracking (workers push, loop prunes) ---
 
@@ -217,13 +241,13 @@ end
 """
     bg_count(server) → Int
 
-Number of tracked background tasks (runaway timed-out handlers, `background`
-tasks). Lock-protected: callable from worker threads.
+Number of tracked background tasks (`background` tasks) plus timed-out
+handlers still occupying workers. Lock-protected: callable from worker threads.
 """
 function bg_count(server::AbstractServer)::Int
     lock(server.runtime.bg_lock)
     try
-        return length(server.runtime.bg_tasks)
+        return length(server.runtime.bg_tasks) + server.runtime.runaways[]
     finally
         unlock(server.runtime.bg_lock)
     end
@@ -232,11 +256,12 @@ end
 """
     _bg_full(server) → Bool
 
-Admission control for `request_timeout_ms`. Timed-out handlers cannot be
-killed (Julia tasks are cooperative), so they are abandoned and tracked;
-once `max_bg_tasks` runaways accumulate, new timed requests are shed with
-`503` instead of piling up more tasks. Finished runaways are pruned first so
-a transient overrun does not shed.
+Admission control for `request_timeout_ms`. Julia tasks cannot be killed, so
+a timed-out handler keeps its worker until it returns; it is counted as a
+runaway until its late reply is discarded. Once `max_bg_tasks` runaways (plus
+registered `background` tasks) accumulate, new timed requests are shed with
+`503` instead of piling up more expired work. Finished background tasks are
+pruned first so a transient overrun does not shed.
 """
 function _bg_full(server::AbstractServer)::Bool
     server.config.max_bg_tasks > 0 || return false
@@ -276,7 +301,7 @@ end
     | `poll_timeout_ms`      | `1`                | Mongoose poll interval                 |
     | `max_body_bytes`       | `MAX_BODY_BYTES`   | Max request body size                  |
     | `drain_timeout_ms`     | `DRAIN_TIMEOUT_MS` | Graceful shutdown drain                |
-    | `request_timeout_ms`   | `0`                | Per-request timeout (0 = disabled)     |
+    | `request_timeout_ms`   | `0`                | Poll-loop request deadline (0 = off)   |
     | `ws_max_frame_bytes`   | `MAX_BODY_BYTES`   | Max WebSocket frame size               |
     | `ws_idle_timeout_ms`   | `0`                | WS idle timeout (0 = disabled)         |
     | `ws_ordered`           | `true`             | Per-connection ordered WS dispatch      |
@@ -284,7 +309,7 @@ end
     | `body_timeout_ms`      | `0`                | Max time to receive a request body     |
     | `max_header_bytes`     | `64 KiB`           | Max request header size (0 = unlimited)|
     | `send_buffer_bytes`    | `1 MiB`            | Unsent bytes per conn (streams + WS)   |
-    | `max_bg_tasks`         | `4×workers`        | Runaway timed-out tasks before 503     |
+    | `max_bg_tasks`         | `4×workers`        | Timed-out/background cap before 503   |
     | `max_connections`      | `0`                | Max open connections (0 = unlimited)   |
     | `router`               | `Router()`         | Custom router instance                 |
     | `tls`                  | `nothing`          | `TLSConfig` for HTTPS                  |

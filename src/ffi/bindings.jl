@@ -44,6 +44,28 @@ function mg_mgr_poll(mgr::Ptr{Cvoid}, timeout::Integer)
     ccall((:mg_mgr_poll, libmongoose), Cint, (Ptr{Cvoid}, Cint), mgr, Cint(timeout))
 end
 
+"""
+    mg_wakeup_init(mgr) → Bool — Initialise mg_wakeup()'s internal socketpair.
+
+Call once after mg_mgr_init(); returns false when the socketpair could not be
+created. Required before any call to [`mg_wakeup`](@ref).
+"""
+function mg_wakeup_init(mgr::Ptr{Cvoid})::Bool
+    return ccall((:mg_wakeup_init, libmongoose), Bool, (Ptr{Cvoid},), mgr)
+end
+
+"""
+    mg_wakeup(mgr, id, buf, len) → Bool — Thread-safe wakeup of a connection.
+
+Sends `[id, buf]` through the internal socketpair; the poll thread delivers
+`MG_EV_WAKEUP` to the connection whose `id` matches. Safe from worker threads.
+"""
+function mg_wakeup(mgr::Ptr{Cvoid}, id::Culong, buf::Ptr{UInt8}, len::Integer)::Bool
+    return ccall((:mg_wakeup, libmongoose), Bool,
+                 (Ptr{Cvoid}, Culong, Ptr{UInt8}, Csize_t),
+                 mgr, id, buf, Csize_t(len))
+end
+
 # --- Connection helpers (mgjl_*) ---
 
 """

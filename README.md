@@ -296,7 +296,7 @@ app = App(4;                         # N = worker pool; App() = sync inline
     body_timeout_ms    = 0,          # max time to receive a request body
     max_header_bytes   = 64 * 1024,  # request-header cap
     send_buffer_bytes  = 1_048_576,  # unsent bytes/conn (streams + WS)
-    max_bg_tasks       = 0,          # 0 = auto (4×workers); runaway cap
+    max_bg_tasks       = 0,          # 0 = auto (4×workers); runaway/background cap
     max_connections    = 0,          # 0 = unlimited
     ws_max_frame_bytes = 1_048_576,
     ws_idle_timeout_ms = 0,          # 0 = disabled
@@ -304,6 +304,9 @@ app = App(4;                         # N = worker pool; App() = sync inline
     tls                = nothing,    # TLSConfig(cert=…, key=…)
 )
 ```
+
+Run async with `julia -t N`; for CPU-bound handlers start with
+`App(max(1, Threads.nthreads() - 1))` to leave headroom for the poll loop.
 
 Units are explicit in every name: `_ms` for timeouts, `_seconds` for protocol
 durations, `_bytes` for sizes. Optional headers/features are disabled with

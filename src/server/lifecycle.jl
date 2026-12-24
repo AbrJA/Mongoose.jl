@@ -70,10 +70,10 @@ end
     shutdown!(server)
 
 Gracefully stop the server: drain requests, stop workers, free resources.
-In-flight requests and tracked background tasks (see `background`, and
-over-budget handlers from `request_timeout_ms`) get one shared grace period of
-`drain_timeout_ms` ms before teardown; tasks still running after it are left
-alone, completed ones are dropped.
+In-flight requests (including timed-out handlers still occupying workers) and
+tracked `background` tasks get one shared grace period of `drain_timeout_ms`
+ms before teardown; tasks still running after it are left alone, completed
+ones are dropped.
 """
 function shutdown!(server::AbstractServer)
     Threads.atomic_xchg!(server.runtime.running, false) || return
@@ -103,18 +103,30 @@ function bind_server!(server::AbstractServer, host::AbstractString, port::Intege
     # C parser mis-reads the address and binds nowhere useful.
     h = occursin(':', host) && !startswith(host, "[") ? "[$host]" : host
     url = "$scheme://$h:$port"
-    if _CLOSURE_CFUNCTIONS
+    # Async replies wake mg_mgr_poll immediately (instead of waiting for the
+    # poll timeout). Must be initialised before the listener is created; the
+    # wakeup target is the listener connection id read from the C struct.
+    wake_ok = server.executor isa AsyncExecutor &&
+              mg_wakeup_init(server.runtime.manager.ptr)
+    listener = if _CLOSURE_CFUNCTIONS
         # Per-server closure: captures the concrete server (static dispatch, trim-safe).
         callback = (conn::Ptr{Cvoid}, ev::Cint, data::Ptr{Cvoid}) -> c_event_callback(server, conn, ev, data)
         cb = @cfunction($callback, Cvoid, (Ptr{Cvoid}, Cint, Ptr{Cvoid}))
         server.runtime.cb_root = cb      # roots the closure for the server's lifetime
-        listener = mg_http_listen(server.runtime.manager.ptr, url, cb.ptr, C_NULL)
+        mg_http_listen(server.runtime.manager.ptr, url, cb.ptr, C_NULL)
     else
         # ARM/AArch64/PPC64: constant callback + registry (JIT profile).
-        listener = mg_http_listen(server.runtime.manager.ptr, url, get_c_callback(),
-                                  Ptr{Cvoid}(objectid(server)))
+        mg_http_listen(server.runtime.manager.ptr, url, get_c_callback(),
+                       Ptr{Cvoid}(objectid(server)))
     end
     listener == C_NULL && throw(BindError("Failed to bind to $url. Port may be in use."))
+    if server.executor isa AsyncExecutor
+        if wake_ok
+            server.runtime.wake_id = mg_connection_id(listener)
+        else
+            @log_warn "mg_wakeup_init failed; async replies wait for poll_timeout_ms"
+        end
+    end
     return url
 end
 
