@@ -238,6 +238,7 @@ mutable struct RunState
     scratch_stale::Vector{Ptr{Cvoid}}    # reusable connection sweep buffer (poll thread)
     scratch_ws_ids::Vector{Int}          # reusable WS idle-sweep id buffer (poll thread)
     tx_buf::Vector{UInt8}                # reusable stream-drain coalescing buffer
+    hdr_buf::Vector{UInt8}               # reusable response-header block buffer (poll thread)
 end
 
 RunState() = RunState(Threads.Atomic{Bool}(false), nothing, nothing, Manager(empty=true), nothing,
@@ -248,7 +249,7 @@ RunState() = RunState(Threads.Atomic{Bool}(false), nothing, nothing, Manager(emp
     Dict{Int,ActiveStream}(),
     Dict{Ptr{Cvoid},ConnState}(), ConnState[],
     Threads.Atomic{UInt64}(0), Task[], Threads.SpinLock(), Culong(0), Threads.Atomic{UInt64}(0), nothing,
-    Int[], Ptr{Cvoid}[], Int[], UInt8[])
+    Int[], Ptr{Cvoid}[], Int[], UInt8[], UInt8[])
 
 @inline function _conn_state!(server::AbstractServer, conn::MgConnection)::ConnState
     conns = server.runtime.conns

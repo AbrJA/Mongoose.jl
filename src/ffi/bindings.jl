@@ -154,6 +154,28 @@ function mgjl_http_reply_bin(conn::MgConnection, status::Integer, headers::Strin
     return nothing
 end
 
+# Reusable header-buffer variant: `headers` must be a NUL-terminated byte
+# buffer (the C helper receives a `const char *`).
+function mgjl_http_reply_bin(conn::MgConnection, status::Integer,
+                             headers::Vector{UInt8}, body::String)
+    GC.@preserve headers body begin
+        ccall((:mgjl_http_reply_bin, libmongoose), Cvoid,
+              (Ptr{Cvoid}, Cint, Ptr{UInt8}, Ptr{UInt8}, Csize_t),
+              conn, Cint(status), pointer(headers), pointer(body), ncodeunits(body))
+    end
+    return nothing
+end
+
+function mgjl_http_reply_bin(conn::MgConnection, status::Integer,
+                             headers::Vector{UInt8}, body::AbstractVector{UInt8})
+    GC.@preserve headers body begin
+        ccall((:mgjl_http_reply_bin, libmongoose), Cvoid,
+              (Ptr{Cvoid}, Cint, Ptr{UInt8}, Ptr{UInt8}, Csize_t),
+              conn, Cint(status), pointer(headers), pointer(body), length(body))
+    end
+    return nothing
+end
+
 """
     mg_http_get_header_ptr(msg_ptr, name) → Ptr{MgStr}
 
@@ -300,7 +322,7 @@ if ignored. Throws `ServerError` on mismatch.
 function verify_abi!()
     ok = sizeof(MgStr) == mgjl_sizeof_str() &&
          sizeof(MgHttpHeader) == mgjl_sizeof_http_header() &&
-         sizeof(MgHttpMessage) == mgjl_sizeof_http_message() &&
+         sizeof(MgHttpMessageLayout) == mgjl_sizeof_http_message() &&
          sizeof(MgWsMessage) == mgjl_sizeof_ws_message()
     ok || throw(ServerError(
         "Mongoose ABI mismatch: the linked libmongoose does not match this " *

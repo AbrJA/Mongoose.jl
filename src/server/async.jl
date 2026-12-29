@@ -156,12 +156,37 @@ function _ring_close!(r::RingBuffer)
     return nothing
 end
 
+# Recommended non-blocking consumer pop: consumes one item and wakes a
+# producer blocked on a full ring. `_ring_try_get!` is the low-level primitive.
+@inline function _ring_try_take!(r::RingBuffer{T})::Union{Nothing,T} where {T}
+    x = _ring_try_get!(r)
+    x === nothing || _ring_wake_put!(r)
+    return x
+end
+
+# Drain all currently ready items, invoking `f` on each; wakes blocked
+# producers when at least one item was consumed. Returns the item count.
+function _ring_drain!(r::RingBuffer{T}, f::F)::Int where {T,F}
+    n = 0
+    while true
+        x = _ring_try_take!(r)
+        x === nothing && break
+        f(x)
+        n += 1
+    end
+    return n
+end
+
 # Blocking take: returns nothing only when the ring is closed and drained.
 function _ring_take!(r::RingBuffer{T})::Union{Nothing,T} where {T}
     while true
         x = _ring_try_get!(r)
-        x !== nothing && return x
+        if x !== nothing
+            _ring_wake_put!(r)
+            return x
+        end
         r.closed[] && return nothing
+        x = nothing
         lock(r.get_cond)
         try
             Threads.atomic_add!(r.wait_get, 1)
@@ -171,10 +196,13 @@ function _ring_take!(r::RingBuffer{T})::Union{Nothing,T} where {T}
                 wait(r.get_cond)
                 x = _ring_try_get!(r)
             end
-            x !== nothing && return x
         finally
             Threads.atomic_sub!(r.wait_get, 1)
             unlock(r.get_cond)
+        end
+        if x !== nothing
+            _ring_wake_put!(r)
+            return x
         end
     end
 end
@@ -340,9 +368,8 @@ function stop!(exec::AsyncExecutor; timeout::Real=5.0)
     while time() < deadline
         all(istaskdone, exec.worker_tasks) && break
         # Consume replies so workers blocked on a full reply ring can finish.
-        while _ring_try_get!(exec.replies) !== nothing
+        while _ring_try_take!(exec.replies) !== nothing
         end
-        _ring_wake_put!(exec.replies)
         yield()
     end
     if !all(istaskdone, exec.worker_tasks)
@@ -463,6 +490,7 @@ function init_server!(app::App)
     empty!(app.runtime.scratch_stale)
     empty!(app.runtime.scratch_ws_ids)
     empty!(app.runtime.tx_buf)
+    empty!(app.runtime.hdr_buf)
     app.runtime.wake_id = Culong(0)
     app.runtime.wakeups[] = 0
 end
@@ -553,7 +581,7 @@ function _expire_request!(server::AbstractServer, id::Int, slot::RequestSlot)::B
     resp = errorresponse(server, req, 504)
     rid = _resolve_rid(req, server)
     echo = _close_echo_flag(resp, req)
-    send_http_response!(conn, resp, rid, echo)
+    _send_http_response!(server, conn, resp, rid, echo)
     (_response_wants_close(resp) || echo) && mgjl_conn_close_after_send(conn)
     return true
 end
@@ -651,7 +679,7 @@ end
 end
 
 @inline function _deliver_reply!(app::App, conn::MgConnection, reply::Kernel.HTTPReply)::Bool
-    send_http_response!(conn, reply.response, reply.rid, reply.close)
+    _send_http_response!(app, conn, reply.response, reply.rid, reply.close)
     reply.close && mgjl_conn_close_after_send(conn)
     _release_request_conn!(app, conn, reply.id)
     return true
@@ -686,7 +714,7 @@ end
 function _dispatch_replies!(exec::AsyncExecutor, app::App)::Bool
     did_send = false
     while true
-        reply = _ring_try_get!(exec.replies)
+        reply = _ring_try_take!(exec.replies)
         reply === nothing && break
         id = reply.id
         if app.config.request_timeout_ms > 0
@@ -703,6 +731,5 @@ function _dispatch_replies!(exec::AsyncExecutor, app::App)::Bool
         end
         _deliver_reply!(app, conn, reply) && (did_send = true)
     end
-    _ring_wake_put!(exec.replies)
     return did_send
 end

@@ -165,12 +165,12 @@ end
 end
 
 @inline function _is_http11(msg::MgHttpMessage)::Bool
-    p = msg.proto
+    p = msg_proto(msg)
     return p.buf != C_NULL && Kernel.bytesequal(p.buf, Int(p.len), "HTTP/1.1")
 end
 
 @inline function _is_http10(msg::MgHttpMessage)::Bool
-    p = msg.proto
+    p = msg_proto(msg)
     return p.buf != C_NULL && Kernel.bytesequal(p.buf, Int(p.len), "HTTP/1.0")
 end
 
@@ -406,7 +406,8 @@ end
 # RFC 9112 §3.2: an HTTP/1.1 request needs exactly one valid Host header.
 function _valid_host(msg::MgHttpMessage)::Bool
     count = 0
-    for h in msg.headers
+    for i in 1:MG_MAX_HTTP_HEADERS
+        h = msg_header_at(msg, i)
         (h.name.buf == C_NULL || h.name.len == 0) && break
         _header_name_is(h.name.buf, Int(h.name.len), "host") || continue
         count += 1
@@ -447,39 +448,41 @@ function preprocess_http(server::AbstractServer, conn::MgConnection, ev_data::Pt
     st.body_ns = UInt64(0)
 
     # RFC 9112 §2.3: only HTTP/1.0 and HTTP/1.1 are implemented → 505 otherwise.
-    if !_is_http11(msg) && !_is_http10(msg)
+    is11 = _is_http11(msg)
+    is10 = !is11 && _is_http10(msg)
+    if !is11 && !is10
         rid = resolve_request_id(server, get(parse_headers(msg), "x-request-id", nothing))
-        send_http_response!(conn, Response(Plain, "505 HTTP Version Not Supported"; status=505), rid)
+        _send_http_response!(server, conn, Response(Plain, "505 HTTP Version Not Supported"; status=505), rid)
         mgjl_conn_close_after_send(conn)
         return nothing
     end
 
     # Track the request protocol for the streaming response path (HTTP/1.0 must
     # not receive Transfer-Encoding: chunked; its streams are close-delimited).
-    st.http10 = _is_http10(msg)
+    st.http10 = is10
 
     # Header-size cap: complete-but-oversized headers get a clean 431 (the
     # incomplete case is dropped by the sweep before more is buffered).
-    if server.config.max_header_bytes > 0 && Int(msg.head.len) > server.config.max_header_bytes
+    if server.config.max_header_bytes > 0 && Int(msg_head(msg).len) > server.config.max_header_bytes
         rid = resolve_request_id(server, get(parse_headers(msg), "x-request-id", nothing))
-        send_http_response!(conn, errorresponse(server, 431), rid)
+        _send_http_response!(server, conn, errorresponse(server, 431), rid)
         return nothing
     end
 
-    method = parse_method(msg.method)
-    uri = to_string(msg.uri)
+    method = parse_method(msg_method(msg))
+    uri = to_string(msg_uri(msg))
 
     # RFC 9112 §3.2: malformed Host on HTTP/1.1 → 400 (and close: framing suspect).
-    if _is_http11(msg) && !_valid_host(msg)
+    if is11 && !_valid_host(msg)
         rid = resolve_request_id(server, get(parse_headers(msg), "x-request-id", nothing))
-        send_http_response!(conn, Response(Plain, "400 Bad Request"; status=400), rid)
+        _send_http_response!(server, conn, Response(Plain, "400 Bad Request"; status=400), rid)
         mgjl_conn_close_after_send(conn)
         return nothing
     end
     target = _origin_target(uri)
     if target === nothing
         rid = resolve_request_id(server, get(parse_headers(msg), "x-request-id", nothing))
-        send_http_response!(conn, Response(Plain, "400 Bad Request"; status=400), rid)
+        _send_http_response!(server, conn, Response(Plain, "400 Bad Request"; status=400), rid)
         mgjl_conn_close_after_send(conn)
         return nothing
     end
@@ -490,7 +493,7 @@ function preprocess_http(server::AbstractServer, conn::MgConnection, ev_data::Pt
         res = Response(200, Pair{String,String}[
             "Allow" => "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS"], "")
         rid = resolve_request_id(server, get(parse_headers(msg), "x-request-id", nothing))
-        send_http_response!(conn, res, rid)
+        _send_http_response!(server, conn, res, rid)
         return nothing
     end
 
@@ -501,9 +504,9 @@ function preprocess_http(server::AbstractServer, conn::MgConnection, ev_data::Pt
     end
 
     # 2. Body size enforcement (mongoose buffers up to its 8 MiB ceiling)
-    if msg.body.len > server.config.max_body_bytes
+    if msg_body(msg).len > server.config.max_body_bytes
         rid = resolve_request_id(server, get(parse_headers(msg), "x-request-id", nothing))
-        send_http_response!(conn, errorresponse(server, 413), rid)
+        _send_http_response!(server, conn, errorresponse(server, 413), rid)
         return nothing
     end
 
@@ -535,7 +538,7 @@ function on_http_message(server::AbstractServer, conn::MgConnection, ev_data::Pt
         else
             resp = res::Response
             echoed = _close_echo_flag(resp, req)
-            send_http_response!(conn, resp, rid, echoed)
+            _send_http_response!(server, conn, resp, rid, echoed)
             (_response_wants_close(resp) || echoed) && mgjl_conn_close_after_send(conn)
         end
     else
@@ -552,7 +555,7 @@ function on_http_message(server::AbstractServer, conn::MgConnection, ev_data::Pt
             res = _add_header_once(errorresponse(server, 503), "Retry-After", "1")
             res = _echo_conn_close!(res, req)
             @log_warn "Request shed: runaway timed-out tasks reached $(server.config.max_bg_tasks)"
-            send_http_response!(conn, res::Response, resolve_request_id(req, server))
+            _send_http_response!(server, conn, res::Response, resolve_request_id(req, server))
             _response_wants_close(res) && mgjl_conn_close_after_send(conn)
             return nothing
         end
@@ -567,7 +570,7 @@ function on_http_message(server::AbstractServer, conn::MgConnection, ev_data::Pt
             st.req_id == id && (st.req_id = 0)
             res = _add_header_once(errorresponse(server, 503), "Retry-After", "1")
             res = _echo_conn_close!(res, req)
-            send_http_response!(conn, res::Response, resolve_request_id(req, server))
+            _send_http_response!(server, conn, res::Response, resolve_request_id(req, server))
             _response_wants_close(res) && mgjl_conn_close_after_send(conn)
         elseif timeout > 0
             _register_timeout!(server, id, conn, req, timeout)

@@ -25,7 +25,7 @@ Mongoose.init_executor!(exec_offer)
 reply_offer() = begin
     reply = Kernel.WSMessageReply(1, Message("ok"))
     Mongoose._offer_reply!(exec_offer, reply)
-    Mongoose._ring_try_get!(exec_offer.replies)
+    Mongoose._ring_try_take!(exec_offer.replies)
 end
 
 # --- Worker roundtrip (submit → run → reply → take) ---
@@ -82,7 +82,7 @@ let exec = bcast_app.executor
     end
     global broadcast_fanout! = () -> begin
         Mongoose.broadcastws(bcast_app, "/x", "hi")
-        while Mongoose._ring_try_get!(exec.replies) !== nothing
+        while Mongoose._ring_try_take!(exec.replies) !== nothing
         end
     end
 end

@@ -69,7 +69,7 @@ end
     reply = Mongoose.Kernel.WSMessageReply(1, Message("x"))
     @test Mongoose._offer_reply!(exec, reply) === true
     @test Mongoose._offer_reply!(exec, reply) === false   # full → caller drops
-    @test Mongoose._ring_try_get!(exec.replies) === reply
+    @test Mongoose._ring_try_take!(exec.replies) === reply
     @test Mongoose._offer_reply!(exec, reply) === true
 end
 
@@ -120,4 +120,19 @@ end
     reply = Mongoose._ring_take!(exec.replies)
     @test reply.id == 123
     stop!(exec)
+end
+
+
+@testset "RingBuffer wakes a blocked producer on consume" begin
+    r = Mongoose.RingBuffer{Int}(2)
+    @test Mongoose._ring_try_put!(r, 1) && Mongoose._ring_try_put!(r, 2)
+    t = Threads.@spawn Mongoose._ring_put!(r, 3)
+    sleep(0.05)
+    @test !istaskdone(t)
+    @test Mongoose._ring_try_take!(r) == 1
+    @test fetch(t) === true
+    @test Mongoose._ring_try_take!(r) == 2
+    @test Mongoose._ring_try_take!(r) == 3
+    @test Mongoose._ring_try_take!(r) === nothing
+    Mongoose._ring_close!(r)
 end

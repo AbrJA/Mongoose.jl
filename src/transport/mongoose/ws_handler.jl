@@ -282,7 +282,7 @@ function (d::_WSUpgradeDispatch)(route_idx::Int, endpoint, params)
         send_stream_response!(d.server, d.conn, res)
     elseif res isa Response
         echoed = _echo_conn_close!(res, req)
-        send_http_response!(d.conn, echoed, resolve_request_id(req, d.server))
+        _send_http_response!(d.server, d.conn, echoed, resolve_request_id(req, d.server))
         _response_wants_close(echoed) && mgjl_conn_close_after_send(d.conn)
     end
     return true

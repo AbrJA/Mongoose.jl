@@ -11,21 +11,32 @@ derives `Content-Length` itself, so string and byte bodies are framed
 identically and the connection keeps its response state (keep-alive safe).
 """
 function send_http_response!(conn::MgConnection, res::Response)
-    mgjl_http_reply_bin(conn, res.status, _header_block(res, nothing, false), res.body)
+    buf = UInt8[]
+    _write_header_block!(buf, res, nothing, false)
+    mgjl_http_reply_bin(conn, res.status, buf, res.body)
 end
 
-"""
-    send_http_response!(conn, response, request_id, echo_close=false)
-
-Send response with `X-Request-Id` injected while formatting the header block.
-`request_id` is either a sanitized client string or the internal sequence
-number (`UInt64`, written digit-by-digit without a String allocation).
-`echo_close` emits `Connection: close` in the header block (no header-vector
-copy for the common request-close echo).
-"""
 function send_http_response!(conn::MgConnection, res::Response,
                              rid::Union{String,UInt64}, echo_close::Bool=false)
-    mgjl_http_reply_bin(conn, res.status, _header_block(res, rid, echo_close), res.body)
+    buf = UInt8[]
+    _write_header_block!(buf, res, rid, echo_close)
+    mgjl_http_reply_bin(conn, res.status, buf, res.body)
+end
+
+# Poll-thread hot path: format into the server's reusable scratch buffer and
+# pass its pointer directly to the C reply helper (no per-response IO/String).
+@inline function _send_http_response!(server::AbstractServer, conn::MgConnection, res::Response)
+    buf = server.runtime.hdr_buf
+    _write_header_block!(buf, res, nothing, false)
+    mgjl_http_reply_bin(conn, res.status, buf, res.body)
+end
+
+@inline function _send_http_response!(server::AbstractServer, conn::MgConnection,
+                                      res::Response, rid::Union{String,UInt64},
+                                      echo_close::Bool=false)
+    buf = server.runtime.hdr_buf
+    _write_header_block!(buf, res, rid, echo_close)
+    mgjl_http_reply_bin(conn, res.status, buf, res.body)
 end
 
 # Cached Date header value (poll-thread only: all sends happen on the loop).
@@ -40,12 +51,26 @@ const _DATE_CACHE = Ref((Int64(-1), ""))
     return s
 end
 
-# Minimal-allocation decimal writer: avoids `print(io, ::UInt64)` building an
-# intermediate digit String (verified 64 B saved per numeric request id).
-@inline function _write_uint64(io::IO, x::UInt64)::Nothing
+@inline function _append_ascii!(buf::Vector{UInt8}, s::String)::Vector{UInt8}
+    append!(buf, codeunits(s))
+    return buf
+end
+
+@inline function _append_header_pair!(buf::Vector{UInt8}, k::String, v::String)::Vector{UInt8}
+    append!(buf, codeunits(k))
+    push!(buf, UInt8(':'))
+    push!(buf, UInt8(' '))
+    append!(buf, codeunits(v))
+    push!(buf, UInt8('\r'))
+    push!(buf, UInt8('\n'))
+    return buf
+end
+
+# Minimal-allocation decimal writer into a byte buffer (no intermediate String).
+@inline function _append_uint64!(buf::Vector{UInt8}, x::UInt64)::Vector{UInt8}
     if x == UInt64(0)
-        write(io, UInt8(0x30))
-        return nothing
+        push!(buf, UInt8(0x30))
+        return buf
     end
     p = UInt64(1)
     @inbounds while p <= x ÷ UInt64(10)
@@ -54,35 +79,54 @@ end
     while p > UInt64(0)
         d = x ÷ p
         x -= d * p
-        write(io, UInt8(0x30) + UInt8(d))
+        push!(buf, UInt8(0x30) + UInt8(d))
         p ÷= UInt64(10)
     end
-    return nothing
+    return buf
 end
 
-@inline function _write_request_id(io::IO, rid::String)::Nothing
-    print(io, "X-Request-Id: ", rid, "\r\n")
-    return nothing
+@inline function _write_request_id!(buf::Vector{UInt8}, rid::String)::Vector{UInt8}
+    _append_ascii!(buf, "X-Request-Id: ")
+    _append_ascii!(buf, rid)
+    _append_ascii!(buf, "\r\n")
+    return buf
 end
 
-@inline function _write_request_id(io::IO, rid::UInt64)::Nothing
-    print(io, "X-Request-Id: ")
-    _write_uint64(io, rid)
-    print(io, "\r\n")
-    return nothing
+@inline function _write_request_id!(buf::Vector{UInt8}, rid::UInt64)::Vector{UInt8}
+    _append_ascii!(buf, "X-Request-Id: ")
+    _append_uint64!(buf, rid)
+    _append_ascii!(buf, "\r\n")
+    return buf
 end
 
-# One buffer per response header block (no intermediate String concatenation).
+# Write one response header block into `buf`, NUL-terminated for the C helper.
+@inline function _write_header_block!(buf::Vector{UInt8}, res::Response,
+                                      rid::Union{Nothing,String,UInt64},
+                                      echo_close::Bool)::Vector{UInt8}
+    empty!(buf)
+    for (k, v) in res.headers.data
+        Kernel._valid_response_header(k, v) || continue
+        _append_header_pair!(buf, k, v)
+    end
+    echo_close && _append_ascii!(buf, "Connection: close\r\n")
+    # RFC 9110 §6.6.1: an origin server with a clock MUST send Date.
+    if get(res.headers, "date", nothing) === nothing
+        _append_ascii!(buf, "Date: ")
+        _append_ascii!(buf, _date_header_value())
+        _append_ascii!(buf, "\r\n")
+    end
+    rid === nothing || _write_request_id!(buf, rid)
+    push!(buf, 0x00)
+    return buf
+end
+
+# Compatibility helper (tests/tools): header block as an owned String.
 function _header_block(res::Response, rid::Union{Nothing,String,UInt64}=nothing,
                        echo_close::Bool=false)::String
-    io = IOBuffer(sizehint=160)
-    formatheaders(io, res.headers.data)
-    echo_close && print(io, "Connection: close\r\n")
-    # RFC 9110 §6.6.1: an origin server with a clock MUST send Date.
-    get(res.headers, "date", nothing) === nothing &&
-        print(io, "Date: ", _date_header_value(), "\r\n")
-    rid === nothing || _write_request_id(io, rid)
-    return String(take!(io))
+    buf = UInt8[]
+    _write_header_block!(buf, res, rid, echo_close)
+    pop!(buf)  # drop NUL sentinel
+    return String(buf)
 end
 
 """

@@ -212,11 +212,16 @@ end
 
 # Built-in mapping for status-carrying exceptions: a custom error page for that
 # status (trap(app, status, …)) wins; otherwise reply with the message.
+@inline function _has_custom_error(ctx::RequestContext, status::Int)::Bool
+    (!isempty(ctx.registries.errors) && haskey(ctx.registries.errors, status)) && return true
+    isempty(ctx.registries.error_handlers) && return false
+    return _has_error_handler(ctx.registries.error_handlers, status)
+end
+
 @inline function _http_error_response(ctx::RequestContext, req::Request,
                                       status::Int, message::String,
                                       headers::Headers=Headers())::Response
-    (haskey(ctx.registries.errors, status) || _has_error_handler(ctx.registries.error_handlers, status)) &&
-        return errorresponse(ctx, req, status)
+    _has_custom_error(ctx, status) && return errorresponse(ctx, req, status)
     isempty(headers) && push!(headers, "Content-Type" => "text/plain")
     return Response(status, headers, message)
 end
@@ -324,8 +329,7 @@ end
 @inline function _guarded_process(dispatch::F, ctx::RequestContext, request::Request) where {F}
     try
         result = dispatch()
-        if result isa Response &&
-           (haskey(ctx.registries.errors, result.status) || _has_error_handler(ctx.registries.error_handlers, result.status))
+        if result isa Response && _has_custom_error(ctx, result.status)
             result = errorresponse(ctx, request, result.status)
         end
         return _ensure_401_challenge(result)
