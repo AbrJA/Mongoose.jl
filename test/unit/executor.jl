@@ -1,3 +1,14 @@
+# Typed jobs are defined before executor startup so workers spawned at a
+# later world age can invoke them on Julia 1.10 LTS (closures defined after
+# start! require dev_world=true / invokelatest).
+struct _SleepJob <: Mongoose.Kernel.AbstractJob end
+(::_SleepJob)() = sleep(5.0)
+
+struct _ReplyJob <: Mongoose.Kernel.AbstractJob
+    id::Int
+end
+(j::_ReplyJob)() = Mongoose.Kernel.WSMessageReply(j.id, Message("x"))
+
 @testset "Executor contract" begin
     # SyncExecutor runs jobs inline and reports acceptance like every executor.
     s = SyncExecutor()
@@ -52,19 +63,19 @@ end
 
 @testset "AsyncExecutor stop! is bounded and drains replies" begin
     # A worker stuck in a never-returning job must not hang stop! forever.
-    exec = AsyncExecutor(1, 4; dev_world=true)
+    exec = AsyncExecutor(1, 4)
     start!(exec, nothing)
-    submit!(exec, () -> sleep(5.0))
+    submit!(exec, _SleepJob())
     sleep(0.1)                          # let the worker pick up the job
     t0 = time()
     @test_logs (:warn, r"still running") stop!(exec; timeout=0.2)
     @test time() - t0 < 3.0
 
     # A full reply queue (worker blocked in put!) must not deadlock the join.
-    exec2 = AsyncExecutor(1, 1; dev_world=true)
+    exec2 = AsyncExecutor(1, 1)
     start!(exec2, nothing)
     for i in 1:6
-        submit!(exec2, () -> Mongoose.Kernel.WSMessageReply(i, Message("x")))
+        submit!(exec2, _ReplyJob(i))
     end
     ok = timedwait(10.0; pollint=0.05) do
         stop!(exec2; timeout=2.0)
