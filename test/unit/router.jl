@@ -132,7 +132,7 @@ end
 
 @testset "method-map guards" begin
     @test_throws RouteError Mongoose.Kernel.getendpoint(Mongoose.Kernel.MethodMap(), :brew)
-    @test_throws RouteError Mongoose.Kernel._method_bit(:brew)
+    @test_throws RouteError Mongoose.Kernel.method_bit(:brew)
 end
 
 @testset "re-registering a parametric WS route replaces it" begin

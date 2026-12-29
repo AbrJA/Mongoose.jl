@@ -23,7 +23,8 @@ include("base.jl")          # AbstractRequest
 include("strings.jl")       # URL/query/header utilities
 include("formats.jl")       # AbstractFormat + MIME + encode/decode
 include("status.jl")        # statusreason
-include("request.jl")       # Request, Headers, form/multipart/query helpers
+include("request.jl")       # Request, Headers, form/query helpers
+include("multipart.jl")     # MultipartFile + strict multipart/form-data parser
 include("response.jl")      # Response, StreamResponse, Cookie
 include("errors.jl")        # RouteError/ServerError/BindError, HTTPError hierarchy
 include("ws_types.jl")      # Message, WSEndpoint (+ internal Intent/Tagged/WSConn)

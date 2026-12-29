@@ -1,7 +1,9 @@
 @testset "Executor contract" begin
-    # SyncExecutor runs jobs inline.
+    # SyncExecutor runs jobs inline and reports acceptance like every executor.
     s = SyncExecutor()
-    @test submit!(s, () -> 42) == 42
+    ran = Ref(false)
+    @test submit!(s, () -> (ran[] = true; 42)) === true
+    @test ran[]
     @test haspending(s) == false
 
     # Missing capabilities fail loudly.
@@ -38,12 +40,19 @@ end
     submit!(fe3, () -> 1)
     stop!(fe3)
     @test !haspending(fe3)
+
+    # Typed jobs are accepted by the deterministic executor too.
+    struct _FakeJob <: Mongoose.Kernel.AbstractJob end
+    (::_FakeJob)() = 7
+    fe4 = FakeExecutor()
+    @test submit!(fe4, _FakeJob()) === true
+    @test run!(fe4) == Any[7]
 end
 
 
 @testset "AsyncExecutor stop! is bounded and drains replies" begin
     # A worker stuck in a never-returning job must not hang stop! forever.
-    exec = AsyncExecutor(1, 4)
+    exec = AsyncExecutor(1, 4; dev_world=true)
     start!(exec, nothing)
     submit!(exec, () -> sleep(5.0))
     sleep(0.1)                          # let the worker pick up the job
@@ -52,7 +61,7 @@ end
     @test time() - t0 < 3.0
 
     # A full reply queue (worker blocked in put!) must not deadlock the join.
-    exec2 = AsyncExecutor(1, 1)
+    exec2 = AsyncExecutor(1, 1; dev_world=true)
     start!(exec2, nothing)
     for i in 1:6
         submit!(exec2, () -> Mongoose.Kernel.WSMessageReply(i, Message("x")))

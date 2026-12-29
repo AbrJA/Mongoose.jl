@@ -570,6 +570,17 @@ end
 
 # Method bitmask GET=1…HEAD=64; HEAD is served by an explicit `head!` route or
 # implied by a GET route (auto-HEAD), so `Allow` lists HEAD whenever GET exists.
+@inline function method_bit(m::Symbol)::UInt8
+    m === :get     && return 0x01
+    m === :post    && return 0x02
+    m === :put     && return 0x04
+    m === :delete  && return 0x08
+    m === :patch   && return 0x10
+    m === :options && return 0x20
+    m === :head    && return 0x40
+    throw(RouteError("Invalid HTTP method: $m"))
+end
+
 @inline function method_bitmask(mm::MethodMap)::UInt8
     mask = UInt8(0)
     mm.get     === nothing || (mask |= 0x01)

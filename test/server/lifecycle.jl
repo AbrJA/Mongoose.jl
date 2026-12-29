@@ -3,7 +3,6 @@
         app = App()
         @test app isa App
         @test app.runtime.running[] == false
-        @test app.config.workers == 0
         @test app.executor isa SyncExecutor
     end
 
@@ -11,8 +10,6 @@
         app = App(4)
         @test app isa App
         @test app.runtime.running[] == false
-        @test app.config.workers == 4
-        @test app.config.queue_size == 1024
         @test app.executor isa AsyncExecutor
         @test app.executor.workers == 4
         @test app.executor.queue_size == 1024
@@ -20,8 +17,8 @@
 
     @testset "App with custom options" begin
         app = App(2; queue_size=512, poll_timeout_ms=2, max_body_bytes=2048)
-        @test app.config.workers == 2
-        @test app.config.queue_size == 512
+        @test app.executor.workers == 2
+        @test app.executor.queue_size == 512
         @test app.config.poll_timeout_ms == 2
         @test app.config.max_body_bytes == 2048
     end
@@ -118,10 +115,10 @@ end
 
         # The timed-out handler keeps occupying its worker until it returns;
         # no detached task is spawned, and the late reply is discarded by id.
-        @test app.runtime.runaways[] == 1
+        @test app.runtime.timeouts.runaways[] == 1
         @test app.executor.inflight[] == 1
         @test isempty(app.runtime.bg_tasks)
-        @test timedwait(() -> app.runtime.runaways[] == 0 && app.executor.inflight[] == 0,
+        @test timedwait(() -> app.runtime.timeouts.runaways[] == 0 && app.executor.inflight[] == 0,
                         5.0; pollint=0.01) == :ok
 
         resp2 = HTTP.get("http://127.0.0.1:$port/fast"; status_exception=false)

@@ -77,13 +77,26 @@ mutable struct ActiveStream
     chunked::Bool   # false for HTTP/1.0 (raw close-delimited body)
 end
 
+# --- Executor traits/helpers (inline-able; AsyncExecutor overrides in async.jl) ---
+
+@inline _is_async(::AbstractExecutor) = false
+@inline _executor_workers(::AbstractExecutor) = 0
+@inline _executor_queue_size(::AbstractExecutor) = 0
+@inline _executor_inflight(::AbstractExecutor) = 0
+@inline _executor_queue_depth(::AbstractExecutor) = 0
+@inline _mode_label(::AbstractExecutor) = "sync"
+@inline _set_dev_world!(::AbstractExecutor) = nothing
+@inline _clear_wake_pending!(::AbstractExecutor) = nothing
+
 # --- ServerConfig — Immutable configuration separated from runtime state ---
 
 """
     ServerConfig — Immutable tuning parameters for the server.
 
     Separated from `App` runtime state to clearly distinguish what's
-    configuration (set once) vs what changes during execution.
+    configuration (set once) vs what changes during execution. Pool sizing
+    (`workers`, `queue_size`, `dev_world`) lives on the executor; `App`
+    resolves `max_bg_tasks=0` (4×workers) once at construction.
 """
 struct ServerConfig
     poll_timeout_ms::Int
@@ -98,10 +111,7 @@ struct ServerConfig
     send_buffer_bytes::Int
     max_bg_tasks::Int
     max_connections::Int
-    workers::Int
-    queue_size::Int
     ws_ordered::Bool
-    dev_world::Bool
 
     function ServerConfig(;
                           poll_timeout_ms::Integer=1,
@@ -116,10 +126,7 @@ struct ServerConfig
                           send_buffer_bytes::Integer=DEFAULT_SEND_BUFFER_BYTES,
                           max_bg_tasks::Integer=0,
                           max_connections::Integer=0,
-                          workers::Integer=0,
-                          queue_size::Integer=1024,
-                          ws_ordered::Bool=true,
-                          dev_world::Bool=false)
+                          ws_ordered::Bool=true)
         max_body_bytes > 0 || throw(ServerError("max_body_bytes must be > 0"))
         max_body_bytes <= C_RECV_CEILING_BYTES ||
             throw(ServerError("max_body_bytes must be <= $C_RECV_CEILING_BYTES bytes " *
@@ -138,38 +145,15 @@ struct ServerConfig
         send_buffer_bytes >= 0 || throw(ServerError("send_buffer_bytes must be >= 0"))
         max_bg_tasks >= 0 || throw(ServerError("max_bg_tasks must be >= 0"))
         max_connections >= 0 || throw(ServerError("max_connections must be >= 0"))
-        workers >= 0 || throw(ServerError("workers must be >= 0"))
-        workers > 0 && queue_size > 0 || workers == 0 ||
-            throw(ServerError("queue_size must be > 0 when workers > 0"))
-        # 0 = auto: four runaways per worker (the concurrency budget).
-        bg_cap = max_bg_tasks == 0 ? 4 * max(Int(workers), 1) : Int(max_bg_tasks)
         new(Int(poll_timeout_ms), Int(max_body_bytes), Int(drain_timeout_ms),
             Int(request_timeout_ms), Int(ws_max_frame_bytes), Int(ws_idle_timeout_ms),
             Int(header_timeout_ms), Int(body_timeout_ms), Int(max_header_bytes),
-            Int(send_buffer_bytes), bg_cap, Int(max_connections), Int(workers), Int(queue_size),
-            Bool(ws_ordered), Bool(dev_world))
+            Int(send_buffer_bytes), Int(max_bg_tasks), Int(max_connections),
+            Bool(ws_ordered))
     end
 end
 
 # --- App — unified server type ---
-
-"""
-    RequestSlot — poll-loop deadline/in-flight state for one async HTTP request.
-
-    The worker owns execution; the poll thread only checks `deadline_ns` and
-    sends `504` if it expires. `req` supplies the timeout error page / close
-    echo; the monotonic connection id in `connections` prevents a late reply
-    from touching a reused or closed connection. `runaway` marks a timed-out
-    handler whose late reply is still owed to worker accounting.
-"""
-mutable struct RequestSlot
-    conn::MgConnection
-    req::Request
-    deadline_ns::UInt64
-    runaway::Bool
-    RequestSlot(conn::MgConnection, req::Request, deadline_ns::UInt64) =
-        new(conn, req, deadline_ns, false)
-end
 
 """
     ConnState — single per-connection runtime record (poll thread).
@@ -214,17 +198,11 @@ mutable struct RunState
     url::Union{Nothing,String}
     manager::Manager
     tls::Union{Nothing,TLSConfig}
-    ws_clients::Dict{Int,Kernel.WSConn}
-    ws_bcast::Dict{String,Vector{Int}}   # immutable-per-path broadcast snapshot (COW)
-    ws_pending::Dict{Int,Kernel.WSPending}  # ordered WS dispatch FIFOs (poll thread)
-    ws_lock::Threads.SpinLock     # guards ws_clients + ws_bcast swap
+    ws::WSRegistry                         # WebSocket clients/broadcast/pending state
     id_seq::Threads.Atomic{UInt64}       # X-Request-Id sequence
     conn_seq::Threads.Atomic{UInt64}     # Connection id sequence (HTTP async + WS)
     connections::Dict{Int,MgConnection}  # Transport-side in-flight (async): id → conn
-    requests::Dict{Int,RequestSlot}      # Timed async requests + runaways (poll thread)
-    timed_order::Vector{Tuple{UInt64,Int}}  # Insertion order; deadlines non-decreasing
-    timed_head::Int                      # First live/stale entry in timed_order
-    runaways::Threads.Atomic{Int}        # Count of timed-out handlers still in workers
+    timeouts::RequestTracker             # Timed async requests + runaways (poll thread)
     streams::Dict{Int,ActiveStream}      # Streaming responses drained by the loop
     conns::Dict{Ptr{Cvoid},ConnState}    # Per-connection state (poll thread)
     conn_pool::Vector{ConnState}         # Recycled ConnState objects
@@ -242,10 +220,8 @@ mutable struct RunState
 end
 
 RunState() = RunState(Threads.Atomic{Bool}(false), nothing, nothing, Manager(empty=true), nothing,
-    Dict{Int,Kernel.WSConn}(), Dict{String,Vector{Int}}(), Dict{Int,Kernel.WSPending}(), Threads.SpinLock(),
-    Threads.Atomic{UInt64}(0), Threads.Atomic{UInt64}(0),
-    Dict{Int,MgConnection}(), Dict{Int,RequestSlot}(),
-    Tuple{UInt64,Int}[], 1, Threads.Atomic{Int}(0),
+    WSRegistry(), Threads.Atomic{UInt64}(0), Threads.Atomic{UInt64}(0),
+    Dict{Int,MgConnection}(), RequestTracker(),
     Dict{Int,ActiveStream}(),
     Dict{Ptr{Cvoid},ConnState}(), ConnState[],
     Threads.Atomic{UInt64}(0), Task[], Threads.SpinLock(), Culong(0), Threads.Atomic{UInt64}(0), nothing,
@@ -304,7 +280,7 @@ handlers still occupying workers. Lock-protected: callable from worker threads.
 function bg_count(server::AbstractServer)::Int
     lock(server.runtime.bg_lock)
     try
-        return length(server.runtime.bg_tasks) + server.runtime.runaways[]
+        return length(server.runtime.bg_tasks) + server.runtime.timeouts.runaways[]
     finally
         unlock(server.runtime.bg_lock)
     end
@@ -325,11 +301,11 @@ function _bg_full(server::AbstractServer)::Bool
     cap > 0 || return false
     lock(server.runtime.bg_lock)
     try
-        length(server.runtime.bg_tasks) + server.runtime.runaways[] >= cap || return false
+        length(server.runtime.bg_tasks) + server.runtime.timeouts.runaways[] >= cap || return false
         # Only prune once over budget: finished tasks linger until the health
         # tick, so the common (under-cap) path stays a single O(1) length check.
         filter!(!istaskdone, server.runtime.bg_tasks)
-        return length(server.runtime.bg_tasks) + server.runtime.runaways[] >= cap
+        return length(server.runtime.bg_tasks) + server.runtime.timeouts.runaways[] >= cap
     finally
         unlock(server.runtime.bg_lock)
     end
@@ -444,15 +420,16 @@ function App(executor::AbstractExecutor;
              middleware=nothing,
              services::NamedTuple=NamedTuple()) where {R<:AbstractRouter}
 
-    # Derive the pool config from the actual executor (a type branch: folds).
-    w = executor isa AsyncExecutor ? executor.workers : 0
-    q = executor isa AsyncExecutor ? executor.queue_size : 1024
-
+    # max_bg_tasks=0 means four runaways per worker; workers/queue_size live on
+    # the executor (single source of truth).
+    w = _executor_workers(executor)
+    bg_cap = max_bg_tasks == 0 ? 4 * max(w, 1) : Int(max_bg_tasks)
     cfg = ServerConfig(;
         poll_timeout_ms, max_body_bytes, drain_timeout_ms, request_timeout_ms,
         ws_max_frame_bytes, ws_idle_timeout_ms, header_timeout_ms, body_timeout_ms,
-        max_header_bytes, send_buffer_bytes, max_bg_tasks, max_connections,
-        workers=w, queue_size=q, ws_ordered, dev_world)
+        max_header_bytes, send_buffer_bytes, max_bg_tasks=bg_cap, max_connections,
+        ws_ordered)
+    dev_world && _set_dev_world!(executor)
 
     for code in keys(errors)
         (100 <= code <= 599) || throw(ServerError("Error status code must be in [100,599], got $code"))
@@ -758,8 +735,8 @@ background(f::Function, app::App) = background(app, f)
 # --- Display ---
 
 function Base.show(io::IO, app::App)
-    mode = app.config.workers == 0 ? "sync" : "async($(app.config.workers) workers)"
-    print(io, "App($mode, $(length(app)) routes, $(length(app.context.middlewares)) middleware)")
+    print(io, "App(" *_mode_label(app.executor) *
+          ", $(length(app)) routes, $(length(app.context.middlewares)) middleware)")
 end
 
 # --- use (wires the Kernel middleware protocol onto an App) ---
@@ -813,25 +790,30 @@ end
 use(f::Function, app::App; paths=nothing) = use(app, f; paths=paths)
 
 # Metrics gauges: rebuild with the server captured (callers use the return value).
-function attach!(mw::Metrics{Nothing}, server::AbstractServer)
+function server_stats(server::AbstractServer)
     exec = server.executor
-    state = () -> (
+    return (
         connections = length(server.runtime.conns),
-        ws_clients = length(server.runtime.ws_clients),
+        ws_clients = length(server.runtime.ws.clients),
         streams = length(server.runtime.streams),
-        inflight = exec isa AsyncExecutor ? exec.inflight[] : 0,
-        queue_depth = exec isa AsyncExecutor ? _ring_count(exec.calls) : 0,
+        inflight = _executor_inflight(exec),
+        queue_depth = _executor_queue_depth(exec),
         bg_tasks = bg_count(server),
         ws_dropped = server.runtime.ws_dropped[],
     )
+end
+
+function attach!(mw::Metrics{Nothing}, server::AbstractServer)
+    state = () -> server_stats(server)
     return Metrics{typeof(state)}(mw.shards, mw.path, state)
 end
 
 attach!(mw::Metrics, ::AbstractServer) = mw   # already attached
 
 Base.show(io::IO, c::ServerConfig) =
-    print(io, "ServerConfig(workers=", c.workers, ", poll_timeout_ms=", c.poll_timeout_ms,
-          ", max_body_bytes=", c.max_body_bytes, ")")
+    print(io, "ServerConfig(poll_timeout_ms=", c.poll_timeout_ms,
+          ", max_body_bytes=", c.max_body_bytes,
+          ", max_bg_tasks=", c.max_bg_tasks, ")")
 Base.show(io::IO, s::RunState) =
     print(io, "RunState(running=", s.running[], ", connections=", length(s.connections),
           ", streams=", length(s.streams), ")")

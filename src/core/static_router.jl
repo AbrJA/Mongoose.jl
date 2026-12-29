@@ -78,17 +78,6 @@ Base.show(io::IO, r::StaticRoute{M}) where {M} =
 @inline _route_is_fixed(route::StaticRoute{M,PT}) where {M,PT} = _is_fixed(PT)
 @inline _route_is_catchall(route::StaticRoute{M,PT}) where {M,PT} = _is_catchall(PT)
 
-@inline function _method_bit(m::Symbol)::UInt8
-    m === :get     && return 0x01
-    m === :post    && return 0x02
-    m === :put     && return 0x04
-    m === :delete  && return 0x08
-    m === :patch   && return 0x10
-    m === :options && return 0x20
-    m === :head    && return 0x40
-    throw(RouteError("Invalid HTTP method: $m"))
-end
-
 # --- Static router ---
 
 """
@@ -295,7 +284,7 @@ end
                 if method === $(QuoteNode(M))
                     return (k(routes[$i], ()), true, mask)
                 else
-                    mask |= $(UInt8(_method_bit(M) | (M === :get ? 0x40 : 0x00)))
+                    mask |= $(UInt8(method_bit(M) | (M === :get ? 0x40 : 0x00)))
                 end
             end
         end)
@@ -321,7 +310,7 @@ end
                     if method === $(QuoteNode(M))
                         return (k(routes[$i], params), mask, parse_failed)
                     else
-                        mask |= $(UInt8(_method_bit(M) | (M === :get ? 0x40 : 0x00)))
+                        mask |= $(UInt8(method_bit(M) | (M === :get ? 0x40 : 0x00)))
                     end
                 end
             end
@@ -343,7 +332,7 @@ end
             if method === $(QuoteNode(M))
                 return (k(routes[$i], ()), mask)
             else
-                mask |= $(UInt8(_method_bit(M) | (M === :get ? 0x40 : 0x00)))
+                mask |= $(UInt8(method_bit(M) | (M === :get ? 0x40 : 0x00)))
             end
         end)
     end
@@ -361,20 +350,6 @@ Base.@noinline function _invoke_static(route::StaticRoute, ctx::RequestContext, 
     terminal = _handler_terminal(route.handler, params)
     return format_response(runpipeline(ctx.middlewares, route.middleware, req, terminal))
 end
-
-struct NotFoundTerminal end
-(t::NotFoundTerminal)(r::Request) = Response(Plain, "404 Not Found"; status=404)
-
-struct MethodNotAllowedTerminal
-    mask::UInt8
-end
-(t::MethodNotAllowedTerminal)(r::Request) = _method_not_allowed(t.mask)
-
-struct BadParamsTerminal end
-(t::BadParamsTerminal)(r::Request) = Response(Plain, "400 Bad Request"; status=400)
-
-struct NotImplementedTerminal end
-(t::NotImplementedTerminal)(r::Request) = Response(Plain, "501 Not Implemented"; status=501)
 
 @inline function _fallback_static(ctx::RequestContext, req::Request, mask::UInt8)
     terminal = mask == 0x00 ? NotFoundTerminal() : MethodNotAllowedTerminal(mask)
@@ -515,12 +490,8 @@ end
 
 # --- Trim-safe process specialization (CPS dispatch, no RouteResult union) ---
 
-function process(ctx::RequestContext{<:StaticRouter}, request::Request)
-    request = _attach_services(request, ctx.registries.services)
-    return _guarded_process(ctx, request) do
-        _dispatch_static(ctx.router, ctx, request)
-    end
-end
+@inline _dispatch(ctx::RequestContext{<:StaticRouter}, request::Request) =
+    _dispatch_static(ctx.router, ctx, request)
 
 # --- @routes macro ---
 

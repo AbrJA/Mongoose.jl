@@ -12,22 +12,58 @@ All notable changes to Mongoose.jl are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
+### Added
+- **Async executor performance/production pass**: lock-free bounded ring queues
+  (`RingBuffer`, Vyukov sequence slots; SPMC calls / MPSC replies), typed job
+  and reply structs (`HTTPJob`, `WSJob`, `WSOrderedJob`; `HTTPReply`,
+  `StreamStart`, `WSOrderedReply`, `WSMessageReply`), `_deliver_reply!`/
+  `_drop_reply!` dispatch, padded per-worker inflight counters, and the
+  `dev_world` executor option for `Base.invokelatest` hot-reload workers.
+- **Zero-copy multipart**: `MultipartFile{V<:AbstractVector{UInt8}}` stores a
+  `SubArray` view into `req.body`; multipart delimiter/header scans use
+  `findnext` on CR bytes. `Vector(f.data)` remains available when an owned copy
+  is required.
+- **HTTP hot-path cuts**: reusable `RunState.hdr_buf` response-header buffer
+  with a byte-buffer `mgjl_http_reply_bin` binding; pointer-view
+  `MgHttpMessage` (no whole-struct `unsafe_load`); combined single-pass request
+  header parsing; cached HTTP/1.0/1.1 flags; empty-error-registry fast path;
+  shared terminal functors for generic/compiled/static error dispatch.
+- **State cohesion**: `RequestSlot`/`RequestTracker` (deadlines + runaways) and
+  `WSRegistry` (clients, COW broadcast snapshot, ordered queues) encapsulated;
+  `ConnState` freelist and O(1) reverse-index close; reusable scratch buffers;
+  stream chunk coalescing.
+- `bench/async.jl` allocation/latency ceilings; `server_stats(server)` hook
+  decouples Metrics from runtime internals.
+
 ### Changed
-- **Async replies wake the event loop immediately** via `mg_wakeup` (one
-  coalesced datagram per batch) and are flushed with a zero-timeout poll, so a
-  worker reply no longer waits for `poll_timeout_ms`; worker sizing guidance
-  now starts CPU-bound pools at `max(1, Threads.nthreads() - 1)` to leave
-  headroom for the poll loop.
-- **Per-request timeouts run on poll-loop deadlines** (`request_timeout_ms`)
-  instead of spawning a task and polling `timedwait(..., pollint=2ms)` per
-  request. On expiry the poll loop answers `504` and discards the late worker
-  reply by monotonic connection id; the handler keeps its worker until it
-  returns (honest occupancy), and `max_bg_tasks` / `mongoose_bg_tasks` count
-  those timed-out workers plus registered background tasks before shedding new
-  timed requests with `503`.
-- **JSON parsing uses JSON.jl's default `JSON.Object`** (`AbstractDict`) instead
-  of forcing `Dict{String,Any}` in `parsejson` / `decode(Json, …)`: ~30% less
-  allocation and faster parsing; `validate` accepts any parsed object.
+- **Breaking**: `submit!(executor, job)` returns `Bool` for every executor
+  (`SyncExecutor`, `FakeExecutor`, `AsyncExecutor`); the job value is delivered
+  by the executor/reply mechanism, not `submit!`. `FakeExecutor` accepts any
+  callable/`AbstractJob`.
+- **Breaking**: `workers`, `queue_size` and `dev_world` live only on the
+  executor (`AsyncExecutor`); `ServerConfig` no longer mirrors them. `App(workers;
+  queue_size=…)` and `App(dev_world=true)` remain as construction sugar.
+  `AsyncExecutor` validates its own worker/queue sizing.
+- **Breaking**: `MultipartFile` is now parametric and `.data` is a view
+  (`SubArray`) rather than a copied `Vector{UInt8}`; use `Vector(file.data)`
+  when an owned mutable buffer is required.
+- **Breaking**: extracted internal modules/files (`server/ring.jl`,
+  `server/timeouts.jl`, `server/ws_registry.jl`, `core/multipart.jl`,
+  `transport/mongoose/http_validation.jl`, `http_response.jl`, `streaming.jl`);
+  `RunState.requests/timed_order/timed_head/runaways` moved into
+  `RunState.timeouts` and `RunState.ws_*` into `RunState.ws`.
+- Async replies wake the event loop immediately via `mg_wakeup` (one coalesced
+  datagram per batch) and flush with a zero-timeout poll; per-request timeouts
+  run on poll-loop deadlines (`request_timeout_ms`), with `max_bg_tasks`
+  counting timed-out workers + background tasks before shedding with `503`.
+- JSON parsing uses JSON.jl's default `JSON.Object` (`AbstractDict`) in
+  `parsejson`/`decode(Json, …)`.
+
+### Fixed
+- Julia 1.10 LTS precompilation: `fieldoffset` uses integer field indices (both
+  in `MgHttpMessageLayout` and `MgConnectionHead`).
 
 ## [0.5.0] - 2026-12-21
 

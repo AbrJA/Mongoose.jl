@@ -277,7 +277,7 @@ end
             @test r.status == 504
         end
         @test wait_until(timeout=5.0) do
-            app.runtime.runaways[] >= 2
+            app.runtime.timeouts.runaways[] >= 2
         end
         @test app.executor.inflight[] == 2
         @test isempty(app.runtime.bg_tasks)
@@ -291,7 +291,7 @@ end
         put!(gate, nothing)
         put!(gate, nothing)
         @test wait_until(timeout=6.0) do
-            app.runtime.runaways[] == 0 && app.executor.inflight[] == 0
+            app.runtime.timeouts.runaways[] == 0 && app.executor.inflight[] == 0
         end
         r2 = HTTP.get("http://127.0.0.1:$port/ping"; status_exception=false, retry=false)
         @test r2.status == 200
@@ -329,7 +329,7 @@ end
             @test body2 == "fast"
 
             @test wait_until(timeout=5.0) do
-                app.runtime.runaways[] == 0 && app.executor.inflight[] == 0
+                app.runtime.timeouts.runaways[] == 0 && app.executor.inflight[] == 0
             end
             sleep(0.05)
             write(sock, "GET /fast HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -350,12 +350,12 @@ end
     @test 0 <= Mongoose._async_poll_timeout_ms(app) <= 40
     # Completed requests leave stale order entries; they must not pin the wait.
     Mongoose._register_timeout!(app, 2, C_NULL, req, 40)
-    delete!(app.runtime.requests, 1)
+    delete!(app.runtime.timeouts.requests, 1)
     t = Mongoose._async_poll_timeout_ms(app)
     @test 0 <= t <= 40
-    empty!(app.runtime.requests)
-    empty!(app.runtime.timed_order)
-    app.runtime.timed_head = 1
+    empty!(app.runtime.timeouts.requests)
+    empty!(app.runtime.timeouts.order)
+    app.runtime.timeouts.head = 1
     @test Mongoose._async_poll_timeout_ms(app) == 5000
 end
 

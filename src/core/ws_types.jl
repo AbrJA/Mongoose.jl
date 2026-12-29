@@ -15,7 +15,7 @@
     `route_idx` is the 1-based position in a `StaticRouter`'s route tuple (0
     for other routers), `cached_endpoint` holds the resolved endpoint for
     dynamic routers, and `cached_params` the route's typed `NamedTuple`.
-    Guarded by `RunState.ws_lock` for the registry maps; `state` itself is
+    Guarded by `WSRegistry.lock` for the registry maps; `state` itself is
     shared with handlers.
 """
 mutable struct WSConn

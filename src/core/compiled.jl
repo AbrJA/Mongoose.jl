@@ -25,11 +25,6 @@
 
 # --- Prebuilt 0-arity terminal: calls a handler with a baked concrete type ---
 
-# Pre-built short-circuit terminals (mirror the generic path's producers).
-const TERM_404 = (req) -> Response(Plain, "404 Not Found"; status=404)
-const TERM_400 = (req) -> Response(Plain, "400 Bad Request"; status=400)
-const TERM_501 = (req) -> Response(Plain, "501 Not Implemented"; status=501)
-
 """
     Terminal{H} — pre-built terminal for a fixed route / catch-all.
 
@@ -438,7 +433,7 @@ registration order, then the `"*"` catch-all; no match yields the pre-built
 """
 @inline function _compiled_terminal(d::CompiledDispatch, method::Symbol,
                                     clean::AbstractString)
-    method === :unknown && return TERM_501
+    method === :unknown && return NotImplementedTerminal()
     if method === :head
         # Two-pass auto-HEAD: explicit HEAD endpoint wins; otherwise GET serves
         # HEAD (the response body is suppressed by the core pipeline).
@@ -459,7 +454,7 @@ registration order, then the `"*"` catch-all; no match yields the pre-built
     t === nothing || return t
     w = d.wildcard
     w !== nothing && return _action(w, method)
-    return _scan_parsefail(d.chain, clean) ? TERM_400 : TERM_404
+    return _scan_parsefail(d.chain, clean) ? BadParamsTerminal() : NotFoundTerminal()
 end
 
 # --- Pipeline entry point ---

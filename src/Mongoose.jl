@@ -60,17 +60,23 @@ include("util/log.jl")
 
 # --- Server layer (AbstractServer, App, registry, lifecycle) ---
 include("server/base.jl")            # abstract type AbstractServer
+include("server/timeouts.jl")        # RequestSlot, RequestTracker (poll-loop deadlines)
+include("server/ws_registry.jl")     # WSRegistry (clients, broadcast snapshot, pending)
 include("server/core.jl")            # App, Manager, ServerConfig, TLSConfig
+include("server/ring.jl")            # bounded lock-free RingBuffer + counters
 include("server/registry.jl")        # Global server registry (GC-safe callback recovery)
 include("server/lifecycle.jl")       # start!, shutdown!, TLS, bind, drain
-include("server/sync.jl")            # Server event loop
 include("server/async.jl")           # Async worker pool
+include("server/sync.jl")            # Server event loop
 
 # --- Transport layer (Mongoose C adapter) ---
 include("transport/mongoose/adapter.jl")      # FFI → Request conversion
-include("transport/mongoose/connection.jl")    # send_http_response!, send_ws_frame!, StreamWriter
+include("transport/mongoose/connection.jl")    # shared connection helpers
+include("transport/mongoose/http_response.jl") # response header block + C send
+include("transport/mongoose/streaming.jl")     # StreamWriter + drain_streams!
 include("transport/mongoose/ws_handler.jl")    # WS event handlers (upgrade, message, close)
 include("transport/mongoose/events.jl")        # C callback dispatch
+include("transport/mongoose/http_validation.jl") # HTTP header/authority validation
 include("transport/mongoose/http_handler.jl")  # HTTP request processing hot path
 include("transport/fake.jl")                    # FakeTransport — reference transport
 

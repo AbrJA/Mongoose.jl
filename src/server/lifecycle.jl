@@ -24,7 +24,7 @@ function start!(server::AbstractServer; host::AbstractString="127.0.0.1", port::
                 blocking::Bool=true, tls::Union{Nothing,TLSConfig}=nothing)
     Threads.atomic_xchg!(server.runtime.running, true) && return server
 
-    if server.config.workers == 0 && server.config.request_timeout_ms > 0
+    if !_is_async(server.executor) && server.config.request_timeout_ms > 0
         @log_warn "request_timeout_ms is ignored in sync mode (App()); " *
                   "use App(N) for per-request timeouts"
     end
@@ -106,7 +106,7 @@ function bind_server!(server::AbstractServer, host::AbstractString, port::Intege
     # Async replies wake mg_mgr_poll immediately (instead of waiting for the
     # poll timeout). Must be initialised before the listener is created; the
     # wakeup target is the listener connection id read from the C struct.
-    wake_ok = server.executor isa AsyncExecutor &&
+    wake_ok = _is_async(server.executor) &&
               mg_wakeup_init(server.runtime.manager.ptr)
     listener = if _CLOSURE_CFUNCTIONS
         # Per-server closure: captures the concrete server (static dispatch, trim-safe).
@@ -120,7 +120,7 @@ function bind_server!(server::AbstractServer, host::AbstractString, port::Intege
                        Ptr{Cvoid}(objectid(server)))
     end
     listener == C_NULL && throw(BindError("Failed to bind to $url. Port may be in use."))
-    if server.executor isa AsyncExecutor
+    if _is_async(server.executor)
         if wake_ok
             server.runtime.wake_id = mg_connection_id(listener)
         else
