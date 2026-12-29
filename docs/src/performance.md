@@ -67,6 +67,10 @@ start!(app; port=8080)        # binds, then freezes/compiles the route table
   starting point is `App(max(1, Threads.nthreads() - 1))`, tuned with the
   executor queue/inflight gauges. For a runtime-chosen executor, inject it
   explicitly (`App(executor=AsyncExecutor(n))`) so the App type stays concrete.
+  The worker pool uses bounded lock-free ring queues (true non-blocking
+  `submit!`/`_offer_reply!`), typed job/reply structs (no per-request
+  closure/world-age lookup), and padded per-worker inflight counters.
+  `dev_world=true` opts into `Base.invokelatest` for Revise/hot-reload work.
 - **Scoped middleware is cheap.** `route!(...; middleware=(a, b))`,
   `group(...)`, and `use(...; paths=["/api"])` all run through the tuple
   pipeline; route-scoped middleware adds no allocation over an unscoped route.

@@ -128,7 +128,7 @@ end
         t2 = @async HTTP.get("http://127.0.0.1:$port/hold"; status_exception=false,
                              retry=false, read_idle_timeout=30)
         held = wait_until(timeout=5.0) do
-            length(app.runtime.conn_times) >= 2
+            length(app.runtime.conns) >= 2
         end
         @test held
 
@@ -161,11 +161,11 @@ end
     with_server(app) do port
         sock = Sockets.connect("127.0.0.1", port)
         opened = wait_until(timeout=3.0) do
-            !isempty(app.runtime.awaiting_headers)
+            any(st -> st.headers_ns != 0, values(app.runtime.conns))
         end
         @test opened
         closed = wait_until(timeout=6.0) do
-            isempty(app.runtime.awaiting_headers)
+            !any(st -> st.headers_ns != 0, values(app.runtime.conns))
         end
         @test closed
         # Regression: the sweep must close the TCP socket (old path leaked fd/epoll).
@@ -350,10 +350,10 @@ end
     @test 0 <= Mongoose._async_poll_timeout_ms(app) <= 40
     # Completed requests leave stale order entries; they must not pin the wait.
     Mongoose._register_timeout!(app, 2, C_NULL, req, 40)
-    delete!(app.runtime.timed, 1)
+    delete!(app.runtime.requests, 1)
     t = Mongoose._async_poll_timeout_ms(app)
     @test 0 <= t <= 40
-    empty!(app.runtime.timed)
+    empty!(app.runtime.requests)
     empty!(app.runtime.timed_order)
     app.runtime.timed_head = 1
     @test Mongoose._async_poll_timeout_ms(app) == 5000

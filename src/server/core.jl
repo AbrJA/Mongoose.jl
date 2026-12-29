@@ -101,6 +101,7 @@ struct ServerConfig
     workers::Int
     queue_size::Int
     ws_ordered::Bool
+    dev_world::Bool
 
     function ServerConfig(;
                           poll_timeout_ms::Integer=1,
@@ -117,7 +118,8 @@ struct ServerConfig
                           max_connections::Integer=0,
                           workers::Integer=0,
                           queue_size::Integer=1024,
-                          ws_ordered::Bool=true)
+                          ws_ordered::Bool=true,
+                          dev_world::Bool=false)
         max_body_bytes > 0 || throw(ServerError("max_body_bytes must be > 0"))
         max_body_bytes <= C_RECV_CEILING_BYTES ||
             throw(ServerError("max_body_bytes must be <= $C_RECV_CEILING_BYTES bytes " *
@@ -145,24 +147,56 @@ struct ServerConfig
             Int(request_timeout_ms), Int(ws_max_frame_bytes), Int(ws_idle_timeout_ms),
             Int(header_timeout_ms), Int(body_timeout_ms), Int(max_header_bytes),
             Int(send_buffer_bytes), bg_cap, Int(max_connections), Int(workers), Int(queue_size),
-            Bool(ws_ordered))
+            Bool(ws_ordered), Bool(dev_world))
     end
 end
 
 # --- App — unified server type ---
 
 """
-    TimedRequest — poll-loop deadline state for one in-flight async request.
+    RequestSlot — poll-loop deadline/in-flight state for one async HTTP request.
 
     The worker owns execution; the poll thread only checks `deadline_ns` and
     sends `504` if it expires. `req` supplies the timeout error page / close
     echo; the monotonic connection id in `connections` prevents a late reply
-    from touching a reused or closed connection.
+    from touching a reused or closed connection. `runaway` marks a timed-out
+    handler whose late reply is still owed to worker accounting.
 """
-struct TimedRequest
-    deadline_ns::UInt64
+mutable struct RequestSlot
     conn::MgConnection
     req::Request
+    deadline_ns::UInt64
+    runaway::Bool
+    RequestSlot(conn::MgConnection, req::Request, deadline_ns::UInt64) =
+        new(conn, req, deadline_ns, false)
+end
+
+"""
+    ConnState — single per-connection runtime record (poll thread).
+
+    Consolidates the old five pointer-keyed Dicts: slowloris header/body
+    deadlines (`headers_ns`/`body_ns`, 0 = not pending), cached peer address,
+    HTTP/1.0 flag, WebSocket generation id and in-flight async HTTP request id.
+    Recycled through `RunState.conn_pool` on close.
+"""
+mutable struct ConnState
+    headers_ns::UInt64
+    body_ns::UInt64
+    addr::Union{Nothing,String}   # nothing = not resolved; "" = resolved to no peer IP
+    http10::Bool
+    ws_id::Int
+    req_id::Int
+    ConnState() = new(UInt64(0), UInt64(0), nothing, false, 0, 0)
+end
+
+@inline function reset_conn_state!(st::ConnState)
+    st.headers_ns = UInt64(0)
+    st.body_ns = UInt64(0)
+    st.addr = nothing
+    st.http10 = false
+    st.ws_id = 0
+    st.req_id = 0
+    return st
 end
 
 """
@@ -181,40 +215,62 @@ mutable struct RunState
     manager::Manager
     tls::Union{Nothing,TLSConfig}
     ws_clients::Dict{Int,Kernel.WSConn}
-    ws_gen_ids::Dict{Ptr{Cvoid},Int}     # connection pointer → generation id (WS)
+    ws_bcast::Dict{String,Vector{Int}}   # immutable-per-path broadcast snapshot (COW)
     ws_pending::Dict{Int,Kernel.WSPending}  # ordered WS dispatch FIFOs (poll thread)
-    ws_lock::Threads.SpinLock     # guards ws_clients/ws_gen_ids
+    ws_lock::Threads.SpinLock     # guards ws_clients + ws_bcast swap
     id_seq::Threads.Atomic{UInt64}       # X-Request-Id sequence
     conn_seq::Threads.Atomic{UInt64}     # Connection id sequence (HTTP async + WS)
     connections::Dict{Int,MgConnection}  # Transport-side in-flight (async): id → conn
-    timed::Dict{Int,TimedRequest}        # Active timed HTTP requests (poll thread)
+    requests::Dict{Int,RequestSlot}      # Timed async requests + runaways (poll thread)
     timed_order::Vector{Tuple{UInt64,Int}}  # Insertion order; deadlines non-decreasing
     timed_head::Int                      # First live/stale entry in timed_order
-    runaway_ids::Set{Int}                # Timed-out ids whose worker reply is pending
     runaways::Threads.Atomic{Int}        # Count of timed-out handlers still in workers
     streams::Dict{Int,ActiveStream}      # Streaming responses drained by the loop
-    conn_times::Dict{Ptr{Cvoid},Float64} # accept time per open connection (poll thread)
-    awaiting_headers::Dict{Ptr{Cvoid},Float64}  # conns without complete headers yet
-    awaiting_body::Dict{Ptr{Cvoid},Float64}     # conns whose headers arrived, body pending
-    conn_addr::Dict{Ptr{Cvoid},String}   # formatted peer IP, one per connection
-    conn_http10::Dict{Ptr{Cvoid},Bool}   # connections whose request is HTTP/1.0
+    conns::Dict{Ptr{Cvoid},ConnState}    # Per-connection state (poll thread)
+    conn_pool::Vector{ConnState}         # Recycled ConnState objects
     ws_dropped::Threads.Atomic{UInt64}   # WS pushes dropped (queue full / send cap)
     bg_tasks::Vector{Task}
     bg_lock::Threads.SpinLock            # guards bg_tasks (workers push)
     wake_id::Culong                      # listener id for mg_wakeup() (0 = disabled)
     wakeups::Threads.Atomic{UInt64}      # MG_EV_WAKEUP events delivered
     cb_root::Union{Nothing,Base.CFunction}  # roots the per-server C callback closure
+    scratch_done::Vector{Int}            # reusable drain_streams! id buffer (poll thread)
+    scratch_stale::Vector{Ptr{Cvoid}}    # reusable connection sweep buffer (poll thread)
+    scratch_ws_ids::Vector{Int}          # reusable WS idle-sweep id buffer (poll thread)
+    tx_buf::Vector{UInt8}                # reusable stream-drain coalescing buffer
 end
 
 RunState() = RunState(Threads.Atomic{Bool}(false), nothing, nothing, Manager(empty=true), nothing,
-    Dict{Int,Kernel.WSConn}(), Dict{Ptr{Cvoid},Int}(), Dict{Int,Kernel.WSPending}(), Threads.SpinLock(),
+    Dict{Int,Kernel.WSConn}(), Dict{String,Vector{Int}}(), Dict{Int,Kernel.WSPending}(), Threads.SpinLock(),
     Threads.Atomic{UInt64}(0), Threads.Atomic{UInt64}(0),
-    Dict{Int,MgConnection}(), Dict{Int,TimedRequest}(),
-    Tuple{UInt64,Int}[], 1, Set{Int}(), Threads.Atomic{Int}(0),
+    Dict{Int,MgConnection}(), Dict{Int,RequestSlot}(),
+    Tuple{UInt64,Int}[], 1, Threads.Atomic{Int}(0),
     Dict{Int,ActiveStream}(),
-    Dict{Ptr{Cvoid},Float64}(), Dict{Ptr{Cvoid},Float64}(), Dict{Ptr{Cvoid},Float64}(),
-    Dict{Ptr{Cvoid},String}(), Dict{Ptr{Cvoid},Bool}(),
-    Threads.Atomic{UInt64}(0), Task[], Threads.SpinLock(), Culong(0), Threads.Atomic{UInt64}(0), nothing)
+    Dict{Ptr{Cvoid},ConnState}(), ConnState[],
+    Threads.Atomic{UInt64}(0), Task[], Threads.SpinLock(), Culong(0), Threads.Atomic{UInt64}(0), nothing,
+    Int[], Ptr{Cvoid}[], Int[], UInt8[])
+
+@inline function _conn_state!(server::AbstractServer, conn::MgConnection)::ConnState
+    conns = server.runtime.conns
+    st = get(conns, conn, nothing)
+    st === nothing && return _new_conn_state!(server, conn)
+    return st
+end
+
+function _new_conn_state!(server::AbstractServer, conn::MgConnection)::ConnState
+    pool = server.runtime.conn_pool
+    st = isempty(pool) ? ConnState() : pop!(pool)
+    server.runtime.conns[conn] = st
+    return st
+end
+
+function _drop_conn_state!(server::AbstractServer, conn::MgConnection)
+    st = pop!(server.runtime.conns, conn, nothing)
+    st === nothing && return nothing
+    reset_conn_state!(st)
+    push!(server.runtime.conn_pool, st)
+    return nothing
+end
 
 # --- Background task tracking (workers push, loop prunes) ---
 
@@ -264,9 +320,18 @@ registered `background` tasks) accumulate, new timed requests are shed with
 pruned first so a transient overrun does not shed.
 """
 function _bg_full(server::AbstractServer)::Bool
-    server.config.max_bg_tasks > 0 || return false
-    bg_prune!(server)
-    return bg_count(server) >= server.config.max_bg_tasks
+    cap = server.config.max_bg_tasks
+    cap > 0 || return false
+    lock(server.runtime.bg_lock)
+    try
+        length(server.runtime.bg_tasks) + server.runtime.runaways[] >= cap || return false
+        # Only prune once over budget: finished tasks linger until the health
+        # tick, so the common (under-cap) path stays a single O(1) length check.
+        filter!(!istaskdone, server.runtime.bg_tasks)
+        return length(server.runtime.bg_tasks) + server.runtime.runaways[] >= cap
+    finally
+        unlock(server.runtime.bg_lock)
+    end
 end
 
 function bg_snapshot(server::AbstractServer)
@@ -305,6 +370,7 @@ end
     | `ws_max_frame_bytes`   | `MAX_BODY_BYTES`   | Max WebSocket frame size               |
     | `ws_idle_timeout_ms`   | `0`                | WS idle timeout (0 = disabled)         |
     | `ws_ordered`           | `true`             | Per-connection ordered WS dispatch      |
+    | `dev_world`            | `false`            | Workers use `Base.invokelatest` (hot-reload/Revise) |
     | `header_timeout_ms`    | `0`                | Close conns without complete headers   |
     | `body_timeout_ms`      | `0`                | Max time to receive a request body     |
     | `max_header_bytes`     | `64 KiB`           | Max request header size (0 = unlimited)|
@@ -370,6 +436,7 @@ function App(executor::AbstractExecutor;
              send_buffer_bytes::Integer=DEFAULT_SEND_BUFFER_BYTES,
              max_bg_tasks::Integer=0,
              max_connections::Integer=0,
+             dev_world::Bool=false,
              router::R=Router(),
              tls::Union{Nothing,TLSConfig}=nothing,
              errors::AbstractDict{Int,<:Response}=Dict{Int,Response}(),
@@ -384,7 +451,7 @@ function App(executor::AbstractExecutor;
         poll_timeout_ms, max_body_bytes, drain_timeout_ms, request_timeout_ms,
         ws_max_frame_bytes, ws_idle_timeout_ms, header_timeout_ms, body_timeout_ms,
         max_header_bytes, send_buffer_bytes, max_bg_tasks, max_connections,
-        workers=w, queue_size=q, ws_ordered)
+        workers=w, queue_size=q, ws_ordered, dev_world)
 
     for code in keys(errors)
         (100 <= code <= 599) || throw(ServerError("Error status code must be in [100,599], got $code"))
@@ -422,7 +489,8 @@ function teardown!(app::App)
         close(st.channel)
     end
     empty!(app.runtime.streams)
-    empty!(app.runtime.conn_http10)
+    empty!(app.runtime.conns)
+    empty!(app.runtime.conn_pool)
     free!(app.runtime.manager)
 end
 
@@ -747,11 +815,11 @@ use(f::Function, app::App; paths=nothing) = use(app, f; paths=paths)
 function attach!(mw::Metrics{Nothing}, server::AbstractServer)
     exec = server.executor
     state = () -> (
-        connections = length(server.runtime.conn_times),
+        connections = length(server.runtime.conns),
         ws_clients = length(server.runtime.ws_clients),
         streams = length(server.runtime.streams),
         inflight = exec isa AsyncExecutor ? exec.inflight[] : 0,
-        queue_depth = exec isa AsyncExecutor ? Base.n_avail(exec.calls) : 0,
+        queue_depth = exec isa AsyncExecutor ? _ring_count(exec.calls) : 0,
         bg_tasks = bg_count(server),
         ws_dropped = server.runtime.ws_dropped[],
     )

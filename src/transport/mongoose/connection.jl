@@ -167,12 +167,12 @@ channel and spawn the producer task (concrete producer type). The poll thread
 later sends the headers and registers the stream (`send_stream_start!`), so a
 worker can prepare a stream without erasing its producer type.
 """
-function _prepare_stream(resp::StreamResponse{P}) where {P}
+function _prepare_stream(resp::StreamResponse{P}, id::Int=0) where {P}
     chan = Channel{Union{Vector{UInt8},Nothing}}(64)
     # A producer must never run on the poll thread: a CPU-bound generator
     # (@async is sticky) would stall mg_mgr_poll, draining, and timeouts.
     Threads.@spawn _run_stream(chan, resp.producer)
-    return Kernel.StreamStart(chan, resp.status, resp.content_type, resp.headers)
+    return Kernel.StreamStart(id, chan, resp.status, resp.content_type, resp.headers)
 end
 
 """
@@ -189,7 +189,8 @@ function send_stream_start!(server::AbstractServer, conn::MgConnection, start::K
     formatheaders(io, start.headers.data)
     get(start.headers, "date", nothing) === nothing &&
         print(io, "Date: ", _date_header_value(), "\r\n")
-    http10 = get(server.runtime.conn_http10, conn, false)
+    cst = get(server.runtime.conns, conn, nothing)
+    http10 = cst === nothing ? false : cst.http10
     if http10
         # RFC 9112 §6.1: never send Transfer-Encoding to an HTTP/1.0 request.
         # The body is close-delimited raw bytes (`Connection: close`).
@@ -209,7 +210,7 @@ Initiate a chunked streaming response on the poll thread (sync mode): prepare
 the stream and send its headers.
 """
 function send_stream_response!(server::AbstractServer, conn::MgConnection, resp::StreamResponse{P}) where {P}
-    send_stream_start!(server, conn, _prepare_stream(resp))
+    send_stream_start!(server, conn, _prepare_stream(resp, 0))
     return nothing
 end
 
@@ -241,18 +242,38 @@ must run on the poll thread only (C connections are not thread-safe).
 # by the socket). Poll-thread only.
 @inline _send_buffered(conn::MgConnection)::Int = mgjl_conn_send_len(conn)
 
+# Coalesce small ready chunks up to this size into one C write. Larger chunks
+# are sent directly (no copy into the reusable tx buffer).
+const _STREAM_COALESCE_BYTES = 16_384
+
+@inline function _flush_tx!(st::ActiveStream, tx::Vector{UInt8})
+    isempty(tx) && return nothing
+    if st.chunked
+        mg_http_write_chunk(st.conn, tx)
+    else
+        mg_send(st.conn, tx)
+    end
+    empty!(tx)
+    return nothing
+end
+
 function drain_streams!(server::AbstractServer)
     streams = server.runtime.streams
     isempty(streams) && return
     cap = server.config.send_buffer_bytes
-    done = Int[]
+    done = server.runtime.scratch_done
+    empty!(done)
+    tx = server.runtime.tx_buf
     for (id, st) in streams
         chan = st.channel
+        empty!(tx)
         while isopen(chan) && isready(chan)
             # Backpressure: full send buffer stops feeding; chunks stay in the channel.
-            cap > 0 && _send_buffered(st.conn) >= cap && break
+            buffered = cap > 0 ? _send_buffered(st.conn) : 0
+            (cap > 0 && buffered + length(tx) >= cap) && break
             chunk = take!(chan)
             if chunk === nothing
+                _flush_tx!(st, tx)
                 if st.chunked
                     # Terminal chunk: also clears mongoose's response state.
                     mg_http_write_chunk(st.conn, UInt8[])
@@ -261,12 +282,19 @@ function drain_streams!(server::AbstractServer)
                 push!(done, id)
                 break
             end
-            if st.chunked
-                mg_http_write_chunk(st.conn, chunk)
-            elseif !isempty(chunk)
-                mg_send(st.conn, chunk)
+            isempty(chunk) && continue
+            if isempty(tx) && length(chunk) >= _STREAM_COALESCE_BYTES
+                if st.chunked
+                    mg_http_write_chunk(st.conn, chunk)
+                else
+                    mg_send(st.conn, chunk)
+                end
+            else
+                append!(tx, chunk)
+                length(tx) >= _STREAM_COALESCE_BYTES && _flush_tx!(st, tx)
             end
         end
+        _flush_tx!(st, tx)
     end
     for id in done
         delete!(streams, id)

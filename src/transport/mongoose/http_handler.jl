@@ -15,27 +15,34 @@ Close connections that connected but never delivered a complete request
 (slowloris defense). Bounded by `header_timeout_ms`; no-op when disabled.
 """
 function conn_sweep!(server::AbstractServer)
-    now = time()
-    _sweep!(server, server.runtime.awaiting_headers,
-            server.config.header_timeout_ms, now, "header timeout")
-    _sweep!(server, server.runtime.awaiting_body,
-            server.config.body_timeout_ms, now, "body timeout")
-    return nothing
-end
-
-# Close entries older than timeout_ms (0 = disabled); mgjl_conn_error marks,
-# the poll loop closes (mg_close_conn leaks the fd/epoll).
-function _sweep!(server::AbstractServer, track::Dict{Ptr{Cvoid},Float64},
-                 timeout_ms::Int, now::Float64, reason::String)
-    timeout_ms <= 0 && return nothing
-    timeout = timeout_ms / 1000.0
-    stale = Ptr{Cvoid}[]
-    for (c, t) in track
-        (now - t) > timeout && push!(stale, c)
+    conns = server.runtime.conns
+    isempty(conns) && return nothing
+    hdr_ms = server.config.header_timeout_ms
+    body_ms = server.config.body_timeout_ms
+    (hdr_ms <= 0 && body_ms <= 0) && return nothing
+    now = time_ns()
+    stale = server.runtime.scratch_stale
+    if hdr_ms > 0
+        timeout = UInt64(hdr_ms) * UInt64(1_000_000)
+        empty!(stale)
+        for (c, st) in conns
+            t = st.headers_ns
+            (t != 0 && now > t && (now - t) > timeout) && push!(stale, c)
+        end
+        for c in stale
+            mgjl_conn_error(c, "header timeout")
+        end
     end
-    for c in stale
-        delete!(track, c)
-        mgjl_conn_error(c, reason)
+    if body_ms > 0
+        timeout = UInt64(body_ms) * UInt64(1_000_000)
+        empty!(stale)
+        for (c, st) in conns
+            t = st.body_ns
+            (t != 0 && now > t && (now - t) > timeout) && push!(stale, c)
+        end
+        for c in stale
+            mgjl_conn_error(c, "body timeout")
+        end
     end
     return nothing
 end
@@ -55,9 +62,10 @@ body is still arriving. Two jobs:
    dropped instead (`mgjl_conn_error`).
 """
 function on_headers(server::AbstractServer, conn::MgConnection, ev_data::Ptr{Cvoid})
-    delete!(server.runtime.awaiting_headers, conn)
-    # HDRS fires every poll while a body pends; awaiting_body doubles as processed-marker.
-    haskey(server.runtime.awaiting_body, conn) && return nothing
+    st = _conn_state!(server, conn)
+    st.headers_ns = UInt64(0)
+    # HDRS fires every poll while a body pends; body_ns doubles as processed-marker.
+    st.body_ns != 0 && return nothing
 
     if mg_http_get_header_ptr(ev_data, "Content-Length") != C_NULL &&
        mg_http_get_header_ptr(ev_data, "Transfer-Encoding") != C_NULL
@@ -77,7 +85,7 @@ function on_headers(server::AbstractServer, conn::MgConnection, ev_data::Ptr{Cvo
         end
     end
 
-    server.runtime.awaiting_body[conn] = time()
+    st.body_ns = time_ns()
     return nothing
 end
 
@@ -433,9 +441,10 @@ end
 
 function preprocess_http(server::AbstractServer, conn::MgConnection, ev_data::Ptr{Cvoid})::Union{Nothing,Request}
     msg = MgHttpMessage(ev_data)
+    st = _conn_state!(server, conn)
     # A complete request arrived: it no longer counts against the timeouts.
-    delete!(server.runtime.awaiting_headers, conn)
-    delete!(server.runtime.awaiting_body, conn)
+    st.headers_ns = UInt64(0)
+    st.body_ns = UInt64(0)
 
     # RFC 9112 §2.3: only HTTP/1.0 and HTTP/1.1 are implemented → 505 otherwise.
     if !_is_http11(msg) && !_is_http10(msg)
@@ -447,11 +456,7 @@ function preprocess_http(server::AbstractServer, conn::MgConnection, ev_data::Pt
 
     # Track the request protocol for the streaming response path (HTTP/1.0 must
     # not receive Transfer-Encoding: chunked; its streams are close-delimited).
-    if _is_http10(msg)
-        server.runtime.conn_http10[conn] = true
-    elseif haskey(server.runtime.conn_http10, conn)
-        delete!(server.runtime.conn_http10, conn)
-    end
+    st.http10 = _is_http10(msg)
 
     # Header-size cap: complete-but-oversized headers get a clean 431 (the
     # incomplete case is dropped by the sweep before more is buffered).
@@ -554,9 +559,12 @@ function on_http_message(server::AbstractServer, conn::MgConnection, ev_data::Pt
 
         id = Int(Threads.atomic_add!(server.runtime.conn_seq, UInt64(1)) + UInt64(1))
         server.runtime.connections[id] = conn
+        st = _conn_state!(server, conn)
+        st.req_id = id
 
-        if !submit!(exec, () -> _http_job(server, id, req))
+        if !submit!(exec, HTTPJob(server, id, req))
             delete!(server.runtime.connections, id)
+            st.req_id == id && (st.req_id = 0)
             res = _add_header_once(errorresponse(server, 503), "Retry-After", "1")
             res = _echo_conn_close!(res, req)
             send_http_response!(conn, res::Response, resolve_request_id(req, server))
@@ -570,7 +578,21 @@ end
 # --- Async job builders (worker-pool payloads) ---
 
 """
-    _http_job(server, id, request) → Kernel.Tagged
+    HTTPJob{S,R} — typed worker job for one buffered/streamed HTTP request.
+
+    The server and request types are captured as parameters, so the worker's
+    single dynamic dispatch at the queue boundary specializes the call and
+    `_http_job` runs statically (no closure allocation, no `invokelatest`).
+"""
+struct HTTPJob{S,R} <: Kernel.AbstractJob
+    server::S
+    id::Int
+    req::R
+end
+@inline (j::HTTPJob)() = _http_job(j.server, j.id, j.req)
+
+"""
+    _http_job(server, id, request) → HTTPReply | StreamStart
 
 Build the reply for a buffered/streamed HTTP request, adding `X-Request-Id`.
 """
@@ -586,18 +608,18 @@ function _http_job(server::AbstractServer, id::Int, req::Request)
         if res isa StreamResponse
             # Prepare the stream here (worker thread): the producer type is
             # concrete in this frame, so no abstract Function is shipped.
-            return Kernel.Tagged{Kernel.ReplyPayload}(id, _prepare_stream(res))
+            return _prepare_stream(res, id)
         end
         resp = res::Response
         close = _response_wants_close(resp) || _close_echo_flag(resp, req)
-        return Kernel.Tagged{Kernel.ReplyPayload}(id, Kernel.HTTPReply(resp, rid, close))
+        return Kernel.HTTPReply(id, resp, rid, close)
     catch e
         # Anything outside the handler's own try (post-processing) still gets a
         # reply, so the connection entry is cleaned up and the client answered.
         @log_error "Request job error uri=$(req.uri)" e catch_backtrace()
         resp = errorresponse(server, req, 500)
         close = _response_wants_close(resp) || _close_echo_flag(resp, req)
-        return Kernel.Tagged{Kernel.ReplyPayload}(id, Kernel.HTTPReply(resp, rid, close))
+        return Kernel.HTTPReply(id, resp, rid, close)
     end
 end
 

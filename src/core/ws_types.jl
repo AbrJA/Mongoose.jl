@@ -22,15 +22,15 @@ mutable struct WSConn
     const uri::String
     const request::Request
     const state::Dict{Symbol,Any}
-    last_active::Float64
+    last_active::UInt64
     closing::Bool
     const route_idx::Int
     const cached_endpoint::Any
     const cached_params::Any
-    WSConn(uri::String, request::Request, t::Float64=time(), closing::Bool=false) =
+    WSConn(uri::String, request::Request, t::UInt64=time_ns(), closing::Bool=false) =
         new(uri, request, Dict{Symbol,Any}(), t, closing, 0, nothing, NamedTuple())
     WSConn(uri::String, request::Request, route_idx::Int, cached_endpoint, cached_params,
-           t::Float64=time(), closing::Bool=false) =
+           t::UInt64=time_ns(), closing::Bool=false) =
         new(uri, request, Dict{Symbol,Any}(), t, closing, route_idx,
             cached_endpoint, cached_params)
 end
@@ -110,7 +110,7 @@ function WSEndpoint(; on_message::M, on_open::O=nothing,
     return WSEndpoint{M,O,C}(on_message, on_open, on_close, asstrings(allowed_origins))
 end
 
-# --- Internal tagged message wrapper (used by async worker pool) ---
+# --- Internal tagged message wrapper (ordered WS queue) ---
 
 struct Tagged{T}
     id::Int
@@ -127,7 +127,19 @@ end
     the same connection.
 """
 struct WSOrderedReply
+    id::Int
     reply::Union{Nothing,Message}
+end
+
+"""
+    WSMessageReply — one unordered WebSocket frame reply for connection `id`.
+
+    The connection id travels in the reply object itself; dispatch selects
+    `_deliver_reply!` by concrete type instead of unwrapping a `Tagged`.
+"""
+struct WSMessageReply
+    id::Int
+    message::Message
 end
 
 """

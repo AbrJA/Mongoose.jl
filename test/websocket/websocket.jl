@@ -305,7 +305,7 @@ end
         @test wait_until(timeout=5.0) do
             s.runtime.ws_dropped[] > 0
         end
-        conn = first(keys(s.runtime.ws_gen_ids))
+        conn = first(c for (c, st) in s.runtime.conns if st.ws_id != 0)
         @test Mongoose._send_buffered(conn) <= cap + 64 * 1024
         close(sock)
     end

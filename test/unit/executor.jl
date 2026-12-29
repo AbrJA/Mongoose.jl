@@ -55,7 +55,7 @@ end
     exec2 = AsyncExecutor(1, 1)
     start!(exec2, nothing)
     for i in 1:6
-        submit!(exec2, () -> Mongoose.Kernel.Tagged{Mongoose.Kernel.ReplyPayload}(i, Message("x")))
+        submit!(exec2, () -> Mongoose.Kernel.WSMessageReply(i, Message("x")))
     end
     ok = timedwait(10.0; pollint=0.05) do
         stop!(exec2; timeout=2.0)
@@ -66,11 +66,11 @@ end
 
 @testset "AsyncExecutor reply offer is non-blocking" begin
     exec = AsyncExecutor(1, 1)                      # no workers: fully deterministic
-    tagged = Mongoose.Kernel.Tagged{Mongoose.Kernel.ReplyPayload}(1, Message("x"))
-    @test Mongoose._offer_reply!(exec, tagged) === true
-    @test Mongoose._offer_reply!(exec, tagged) === false   # full → caller drops
-    @test take!(exec.replies) === tagged
-    @test Mongoose._offer_reply!(exec, tagged) === true
+    reply = Mongoose.Kernel.WSMessageReply(1, Message("x"))
+    @test Mongoose._offer_reply!(exec, reply) === true
+    @test Mongoose._offer_reply!(exec, reply) === false   # full → caller drops
+    @test Mongoose._ring_try_get!(exec.replies) === reply
+    @test Mongoose._offer_reply!(exec, reply) === true
 end
 
 @testset "worker supervisor respawns dead workers; submit! rejects when stopped" begin
@@ -87,4 +87,37 @@ end
     @test !istaskdone(exec.worker_tasks[1])
     Mongoose.stop!(exec)
     @test submit!(exec, () -> nothing) == false
+end
+
+
+@testset "RingBuffer bounds and FIFO (all capacities)" begin
+    for cap in (1, 2, 3, 5, 8)
+        r = Mongoose.RingBuffer{Int}(cap)
+        @test Mongoose._ring_count(r) == 0
+        for round in 1:3
+            for i in 1:cap
+                @test Mongoose._ring_try_put!(r, i) === true
+            end
+            @test Mongoose._ring_try_put!(r, 999) === false
+            @test Mongoose._ring_count(r) == cap
+            for i in 1:cap
+                @test Mongoose._ring_try_get!(r) == i
+            end
+            @test Mongoose._ring_try_get!(r) === nothing
+            @test Mongoose._ring_count(r) == 0
+        end
+        Mongoose._ring_close!(r)
+        @test Mongoose._ring_try_put!(r, 1) === false
+        @test Mongoose._ring_take!(r) === nothing
+    end
+end
+
+@testset "AsyncExecutor dev_world runs newer-world jobs" begin
+    exec = AsyncExecutor(1, 4; dev_world=true)
+    start!(exec, nothing)
+    @eval _mongoose_dev_world_probe() = 123
+    submit!(exec, () -> Mongoose.Kernel.WSMessageReply(_mongoose_dev_world_probe(), Message("d")))
+    reply = Mongoose._ring_take!(exec.replies)
+    @test reply.id == 123
+    stop!(exec)
 end

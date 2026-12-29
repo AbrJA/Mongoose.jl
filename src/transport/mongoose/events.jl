@@ -93,16 +93,17 @@ end
 
 function on_accept(server::AbstractServer, conn::MgConnection, ::Ptr{Cvoid})
     maxc = server.config.max_connections
-    if maxc > 0 && length(server.runtime.conn_times) >= maxc
+    conns = server.runtime.conns
+    if maxc > 0 && length(conns) >= maxc
         # Refuse early: mgjl_conn_error marks; the poll loop closes (mg_close_conn leaks).
         mgjl_conn_error(conn, "max connections reached")
         return nothing
     end
-    now = time()
-    server.runtime.conn_times[conn] = now
-    # Canonical "headers not complete yet" set: used by the slowloris sweep
-    # and by the header-size cap (independent of `header_timeout_ms`).
-    server.runtime.awaiting_headers[conn] = now
+    st = _conn_state!(server, conn)
+    reset_conn_state!(st)
+    # "Headers not complete yet": used by the slowloris sweep and the
+    # header-size cap (independent of `header_timeout_ms`).
+    st.headers_ns = time_ns()
     tls = server.runtime.tls
     tls !== nothing && init_tls!(conn, tls)
     return nothing

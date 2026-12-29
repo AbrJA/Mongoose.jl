@@ -301,6 +301,7 @@ app = App(4;                         # N = worker pool; App() = sync inline
     ws_max_frame_bytes = 1_048_576,
     ws_idle_timeout_ms = 0,          # 0 = disabled
     ws_ordered         = true,       # ordered WS dispatch per connection
+    dev_world          = false,      # worker invokelatest (hot-reload/Revise)
     tls                = nothing,    # TLSConfig(cert=…, key=…)
 )
 ```

@@ -58,12 +58,12 @@ end
     c1 = Ptr{Cvoid}(0x1000 % UInt)
     id1 = Mongoose._next_conn_id(app)
     Mongoose.ws_register!(app, id1, c1, Mongoose.Kernel.WSConn("/ws", req))
-    @test app.runtime.ws_gen_ids[c1] == id1
+    @test app.runtime.conns[c1].ws_id == id1
     @test app.runtime.connections[id1] == c1
     @test haskey(app.runtime.ws_clients, id1)
 
     Mongoose.on_connection_close(app, c1, C_NULL)
-    @test !haskey(app.runtime.ws_gen_ids, c1)
+    @test !haskey(app.runtime.conns, c1)
     @test !haskey(app.runtime.connections, id1)
     @test !haskey(app.runtime.ws_clients, id1)
 
@@ -73,9 +73,10 @@ end
     id2 = Mongoose._next_conn_id(app)
     Mongoose.ws_register!(app, id2, c2, Mongoose.Kernel.WSConn("/ws", req))
     @test id2 != id1
-    @test app.runtime.ws_gen_ids[c2] == id2
+    @test app.runtime.conns[c2].ws_id == id2
     Mongoose.on_connection_close(app, c2, C_NULL)
-    @test isempty(app.runtime.ws_gen_ids)
+    @test isempty(app.runtime.conns)
+    @test isempty(app.runtime.ws_bcast)
 end
 
 @testset "Typed WS endpoints" begin

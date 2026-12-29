@@ -117,10 +117,11 @@ Peer IP formatted once per connection (the formatting allocates a String) and
 cached until `MG_EV_CLOSE`. Poll-thread only.
 """
 @inline function cached_remote_addr(server::AbstractServer, conn::MgConnection)::Union{Nothing,String}
-    cached = get(server.runtime.conn_addr, conn, nothing)
+    st = _conn_state!(server, conn)
+    cached = st.addr
     cached !== nothing && return isempty(cached) ? nothing : cached
     addr = remote_addr_of(conn)
-    server.runtime.conn_addr[conn] = addr === nothing ? "" : addr
+    st.addr = addr === nothing ? "" : addr
     return addr
 end
 
