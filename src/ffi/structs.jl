@@ -53,14 +53,16 @@ struct MgHttpMessage
     end
 end
 
-const _MSG_METHOD_OFF = Int(fieldoffset(MgHttpMessageLayout, :method))
-const _MSG_URI_OFF = Int(fieldoffset(MgHttpMessageLayout, :uri))
-const _MSG_QUERY_OFF = Int(fieldoffset(MgHttpMessageLayout, :query))
-const _MSG_PROTO_OFF = Int(fieldoffset(MgHttpMessageLayout, :proto))
-const _MSG_HEADERS_OFF = Int(fieldoffset(MgHttpMessageLayout, :headers))
-const _MSG_BODY_OFF = Int(fieldoffset(MgHttpMessageLayout, :body))
-const _MSG_HEAD_OFF = Int(fieldoffset(MgHttpMessageLayout, :head))
-const _MSG_MESSAGE_OFF = Int(fieldoffset(MgHttpMessageLayout, :message))
+# Integer field indices (fieldoffset(::DataType, ::Symbol) is Julia 1.12+ only;
+# fieldoffset(::DataType, ::Integer) works on Julia 1.10 LTS too).
+const _MSG_METHOD_OFF = Int(fieldoffset(MgHttpMessageLayout, 1))
+const _MSG_URI_OFF = Int(fieldoffset(MgHttpMessageLayout, 2))
+const _MSG_QUERY_OFF = Int(fieldoffset(MgHttpMessageLayout, 3))
+const _MSG_PROTO_OFF = Int(fieldoffset(MgHttpMessageLayout, 4))
+const _MSG_HEADERS_OFF = Int(fieldoffset(MgHttpMessageLayout, 5))
+const _MSG_BODY_OFF = Int(fieldoffset(MgHttpMessageLayout, 6))
+const _MSG_HEAD_OFF = Int(fieldoffset(MgHttpMessageLayout, 7))
+const _MSG_MESSAGE_OFF = Int(fieldoffset(MgHttpMessageLayout, 8))
 const _MSG_HEADER_STRIDE = Int(sizeof(MgHttpHeader))
 
 @inline function _msg_str(msg::MgHttpMessage, off::Int)::MgStr
@@ -117,5 +119,5 @@ end
 
 @inline function mg_connection_id(conn::MgConnection)::Culong
     (conn == C_NULL || Sys.WORD_SIZE != 64) && return Culong(0)
-    return unsafe_load(Ptr{Culong}(Ptr{UInt8}(conn) + fieldoffset(MgConnectionHead, :id)))
+    return unsafe_load(Ptr{Culong}(Ptr{UInt8}(conn) + Int(fieldoffset(MgConnectionHead, 6))))
 end
