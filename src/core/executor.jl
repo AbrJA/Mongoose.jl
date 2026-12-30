@@ -16,14 +16,17 @@
 
     ## Contract
 
-    - `submit!(executor, job)` — schedule a job. `SyncExecutor` runs it
-      inline and returns its value; pool executors return nothing.
+    - `submit!(executor, job) → Bool` — schedule/run a job and return whether
+      it was accepted (inline executors always return `true`; queued executors
+      return `false` when full/closed). The job's value is delivered through
+      the executor's own channel/reply mechanism, not through `submit!`.
     - `start!(executor, app)` / `stop!(executor)` — lifecycle.
     - `haspending(executor)` — is work still in flight? (drain support)
 
     Missing methods fail loudly via fallback methods below.
 """
 abstract type AbstractExecutor end
+
 
 """
     AbstractJob — a typed executor job (callable command object).
@@ -80,8 +83,8 @@ const ReplyPayload = Union{HTTPReply,StreamStart,WSOrderedReply,WSMessageReply}
 """
 struct SyncExecutor <: AbstractExecutor end
 
-submit!(::SyncExecutor, job::F) where {F<:Function} = job()
-submit!(::SyncExecutor, job::AbstractJob) = job()
+submit!(::SyncExecutor, job::F) where {F<:Function} = (job(); true)
+submit!(::SyncExecutor, job::AbstractJob) = (job(); true)
 start!(::SyncExecutor, app) = nothing
 stop!(::SyncExecutor) = nothing
 
@@ -103,10 +106,10 @@ stop!(::SyncExecutor) = nothing
     ```
 """
 mutable struct FakeExecutor <: AbstractExecutor
-    jobs::Vector{Function}
+    jobs::Vector{Any}
     results::Vector{Any}
 end
-FakeExecutor() = FakeExecutor(Function[], Any[])
+FakeExecutor() = FakeExecutor(Any[], Any[])
 
 Base.show(io::IO, fe::FakeExecutor) = print(io, "FakeExecutor(", length(fe.jobs), " jobs)")
 
@@ -116,7 +119,7 @@ stop!(fe::FakeExecutor) = (empty!(fe.jobs); empty!(fe.results); fe)
 haspending(fe::FakeExecutor) = !isempty(fe.jobs)
 
 # Queued jobs are never run implicitly: submit! only enqueues (accepted=true).
-submit!(fe::FakeExecutor, job::F) where {F<:Function} = (push!(fe.jobs, job); true)
+submit!(fe::FakeExecutor, job) = (push!(fe.jobs, job); true)
 
 """
     run!(fe::FakeExecutor) → Vector{Any}
@@ -137,7 +140,7 @@ end
 
 # --- Contract-by-fallback methods ---
 
-function submit!(executor::AbstractExecutor, job::Function)
+function submit!(executor::AbstractExecutor, job)
     throw(MethodError(submit!, (executor, job)))
 end
 

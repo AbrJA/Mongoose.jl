@@ -1,14 +1,10 @@
 """
-    Unified event loop for App. Branches on the executor for sync/async mode.
+    Unified event loop for App — dispatched on the concrete executor type.
 """
 
-function event_loop(app::App)
-    if !(app.executor isa AsyncExecutor)
-        _event_loop_sync(app)
-    else
-        _event_loop_async(app)
-    end
-end
+event_loop(app::App) = _event_loop(app, app.executor)
+@inline _event_loop(app::App, ::AbstractExecutor) = _event_loop_sync(app)
+@inline _event_loop(app::App, exec::AsyncExecutor) = _event_loop_async(app, exec)
 
 function _event_loop_sync(app::App)
     mgr = app.runtime.manager.ptr
@@ -16,11 +12,11 @@ function _event_loop_sync(app::App)
     last_sweep = time()
     while app.runtime.running[]
         mg_mgr_poll(mgr, timeout)
-        isempty(app.runtime.ws_clients) || mg_mgr_poll(mgr, 0)
+        isempty(app.runtime.ws.clients) || mg_mgr_poll(mgr, 0)
         drain_streams!(app)
         now = time()
         if (now - last_sweep) >= 1.0
-            app.config.ws_idle_timeout_ms > 0 && !isempty(app.runtime.ws_clients) &&
+            app.config.ws_idle_timeout_ms > 0 && !isempty(app.runtime.ws.clients) &&
                 ws_idle_sweep!(app)
             conn_sweep!(app)
             last_sweep = now
@@ -29,8 +25,7 @@ function _event_loop_sync(app::App)
     end
 end
 
-function _event_loop_async(app::App)
-    exec = app.executor::AsyncExecutor
+function _event_loop_async(app::App, exec::AsyncExecutor)
     last_sweep = time()
     last_health = time()
     while app.runtime.running[]
@@ -52,7 +47,7 @@ function _event_loop_async(app::App)
         end
 
         if (now - last_sweep) >= 1.0
-            app.config.ws_idle_timeout_ms > 0 && !isempty(app.runtime.ws_clients) &&
+            app.config.ws_idle_timeout_ms > 0 && !isempty(app.runtime.ws.clients) &&
                 ws_idle_sweep!(app)
             conn_sweep!(app)
             last_sweep = now

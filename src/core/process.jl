@@ -168,6 +168,23 @@ end
         headers=["Allow" => allow_from_bitmask(mask)])
 end
 
+# Shared short-circuit terminals (isbits; error paths do not allocate a closure
+# per request). Used by generic, compiled and static dispatch.
+struct NotFoundTerminal end
+@inline (::NotFoundTerminal)(r::Request) = Response(Plain, "404 Not Found"; status=404)
+
+struct BadParamsTerminal end
+@inline (::BadParamsTerminal)(r::Request) = Response(Plain, "400 Bad Request"; status=400)
+
+struct NotImplementedTerminal end
+@inline (::NotImplementedTerminal)(r::Request) =
+    Response(Plain, "501 Not Implemented"; status=501)
+
+struct MethodNotAllowedTerminal
+    mask::UInt8
+end
+@inline (t::MethodNotAllowedTerminal)(r::Request) = _method_not_allowed(t.mask)
+
 """
     EndpointCall{E,P} — a matched endpoint bound to its parameter tuple.
 
@@ -197,16 +214,10 @@ union-split codegen (measured +16 B/op on frozen parametric routes).
 """
 function _generic_terminal(router::AbstractRouter, request::Request)
     result = matchroute(router, request.method, request.uri)
-    if result isa NoMatch
-        return ((r) -> Response(Plain, "404 Not Found"; status=404)), ()
-    elseif result isa MethodNotImplemented
-        return ((r) -> Response(Plain, "501 Not Implemented"; status=501)), ()
-    elseif result isa MethodMismatch
-        return ((r) -> _method_not_allowed(result.allowed)), ()
-    elseif result isa ParamMismatch
-        return ((r) -> Response(Plain, "400 Bad Request"; status=400)), ()
-    end
-
+    result isa NoMatch && return NotFoundTerminal(), ()
+    result isa MethodNotImplemented && return NotImplementedTerminal(), ()
+    result isa MethodMismatch && return MethodNotAllowedTerminal(result.allowed), ()
+    result isa ParamMismatch && return BadParamsTerminal(), ()
     return EndpointCall(result.endpoint, result.params), scopedmiddleware(result.endpoint)
 end
 
@@ -254,14 +265,6 @@ function _head_response(result::StreamResponse)
 end
 
 """
-    _apply_head_semantics(result)
-
-Apply HEAD body suppression directly (used by the transport after `process`;
-`process` itself already applies it for every transport).
-"""
-_apply_head_semantics(result) = _head_response(result)
-
-"""
     _apply_bodyless_semantics(result)
 
 RFC 9110 §15.4.5/§15.5.5: `204 No Content` and `304 Not Modified` responses
@@ -297,9 +300,11 @@ metrics) observes all requests.
 function process(ctx::RequestContext, request::Request)::Union{Response,StreamResponse}
     request = _attach_services(request, ctx.registries.services)
     return _guarded_process(ctx, request) do
-        _process_pipeline(ctx, request)
+        _dispatch(ctx, request)
     end
 end
+
+@inline _dispatch(ctx::RequestContext, request::Request) = _process_pipeline(ctx, request)
 
 @inline function _process_pipeline(ctx::RequestContext, request::Request)
     compiled = getterminal(ctx.router, request)

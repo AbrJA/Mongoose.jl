@@ -60,12 +60,12 @@ end
     Mongoose.ws_register!(app, id1, c1, Mongoose.Kernel.WSConn("/ws", req))
     @test app.runtime.conns[c1].ws_id == id1
     @test app.runtime.connections[id1] == c1
-    @test haskey(app.runtime.ws_clients, id1)
+    @test haskey(app.runtime.ws.clients, id1)
 
     Mongoose.on_connection_close(app, c1, C_NULL)
     @test !haskey(app.runtime.conns, c1)
     @test !haskey(app.runtime.connections, id1)
-    @test !haskey(app.runtime.ws_clients, id1)
+    @test !haskey(app.runtime.ws.clients, id1)
 
     # A new connection reusing the same address gets a fresh generation id, so
     # a stale worker reply can never be delivered to it.
@@ -76,7 +76,7 @@ end
     @test app.runtime.conns[c2].ws_id == id2
     Mongoose.on_connection_close(app, c2, C_NULL)
     @test isempty(app.runtime.conns)
-    @test isempty(app.runtime.ws_bcast)
+    @test isempty(app.runtime.ws.bcast)
 end
 
 @testset "Typed WS endpoints" begin

@@ -1,7 +1,7 @@
 """
     WebSocket event handling — upgrade, message dispatch, connection lifecycle.
 
-    New architecture: unified dispatch on AbstractServer, async branch via server.workers > 0.
+    Unified dispatch on AbstractServer; executor type selects inline vs pooled handling.
 """
 
 # --- Parse WebSocket message from FFI ---
@@ -22,12 +22,12 @@ end
 # --- Connection tracking ---
 
 @inline function ws_touch_id!(server::AbstractServer, conn_id::Int, now::UInt64)
-    lock(server.runtime.ws_lock)
+    lock(server.runtime.ws.lock)
     try
-        entry = get(server.runtime.ws_clients, conn_id, nothing)
+        entry = get(server.runtime.ws.clients, conn_id, nothing)
         entry === nothing || (entry.last_active = now)
     finally
-        unlock(server.runtime.ws_lock)
+        unlock(server.runtime.ws.lock)
     end
     return nothing
 end
@@ -38,14 +38,14 @@ end
 # Resolve a WS generation id to its client and refresh last_active under one lock.
 @inline function _ws_touch_get(server::AbstractServer, id::Int)
     now = time_ns()
-    lock(server.runtime.ws_lock)
+    lock(server.runtime.ws.lock)
     try
-        wsc = get(server.runtime.ws_clients, id, nothing)
+        wsc = get(server.runtime.ws.clients, id, nothing)
         wsc === nothing && return nothing
         wsc.last_active = now
         return wsc
     finally
-        unlock(server.runtime.ws_lock)
+        unlock(server.runtime.ws.lock)
     end
 end
 
@@ -55,12 +55,12 @@ end
     cst === nothing && return nothing
     id = cst.ws_id
     id == 0 && return nothing
-    lock(server.runtime.ws_lock)
+    lock(server.runtime.ws.lock)
     try
-        entry = get(server.runtime.ws_clients, id, nothing)
+        entry = get(server.runtime.ws.clients, id, nothing)
         entry === nothing || (entry.last_active = now)
     finally
-        unlock(server.runtime.ws_lock)
+        unlock(server.runtime.ws.lock)
     end
     return nothing
 end
@@ -69,56 +69,17 @@ end
 @inline _next_conn_id(server::AbstractServer)::Int =
     Int(Threads.atomic_add!(server.runtime.conn_seq, UInt64(1)) + UInt64(1))
 
-# Broadcast snapshots are copy-on-write: published path vectors are never
-# mutated, so broadcastws can read them outside the lock without allocation
-# under contention. Register/close run on the poll thread (single writer).
-function _ws_bcast_add(snap::Dict{String,Vector{Int}}, uri::String, id::Int)
-    old = get(snap, uri, nothing)
-    if old === nothing
-        ids = Int[id]
-    else
-        ids = Vector{Int}(undef, length(old) + 1)
-        copyto!(ids, 1, old, 1, length(old))
-        ids[end] = id
-    end
-    new = copy(snap)
-    new[uri] = ids
-    return new
-end
-
-function _ws_bcast_remove(snap::Dict{String,Vector{Int}}, uri::String, id::Int)
-    old = get(snap, uri, nothing)
-    old === nothing && return snap
-    k = findfirst(==(id), old)
-    k === nothing && return snap
-    if length(old) == 1
-        new = copy(snap)
-        delete!(new, uri)
-        return new
-    end
-    ids = Vector{Int}(undef, length(old) - 1)
-    w = 0
-    @inbounds for x in old
-        x == id && continue
-        w += 1
-        ids[w] = x
-    end
-    new = copy(snap)
-    new[uri] = ids
-    return new
-end
-
 @inline function ws_register!(server::AbstractServer, id::Int, conn::MgConnection,
                               wsc::Kernel.WSConn)
     cst = _conn_state!(server, conn)
-    snap = _ws_bcast_add(server.runtime.ws_bcast, wsc.uri, id)
-    lock(server.runtime.ws_lock)
+    snap = _ws_bcast_add(server.runtime.ws.bcast, wsc.uri, id)
+    lock(server.runtime.ws.lock)
     try
-        server.runtime.ws_clients[id] = wsc
-        server.runtime.ws_bcast = snap
+        server.runtime.ws.clients[id] = wsc
+        server.runtime.ws.bcast = snap
         cst.ws_id = id
     finally
-        unlock(server.runtime.ws_lock)
+        unlock(server.runtime.ws.lock)
     end
     # Track the connection so idle sweeps can send close frames in sync mode
     # too (async mode also inserts it, but the mapping is mode-agnostic now).
@@ -364,7 +325,7 @@ function on_ws_message(server::AbstractServer, conn::MgConnection, ev_data::Ptr{
     wsc = _ws_touch_get(server, conn_id)
     wsc === nothing && return
 
-    if server.executor isa AsyncExecutor
+    if _is_async(server.executor)
         server.runtime.connections[conn_id] = conn
         tagged = Kernel.Tagged(conn_id, Kernel.Intent(ws_msg, wsc.uri, wsc))
         if server.config.ws_ordered
@@ -414,12 +375,12 @@ end
 
 function _ws_enqueue_ordered!(server::AbstractServer, tagged::Kernel.Tagged{Kernel.Intent})
     conn_id = tagged.id
-    p = get(server.runtime.ws_pending, conn_id, nothing)
+    p = get(server.runtime.ws.pending, conn_id, nothing)
     if p === nothing
         p = Kernel.WSPending()
-        server.runtime.ws_pending[conn_id] = p
+        server.runtime.ws.pending[conn_id] = p
     end
-    if _ws_waiting(p) + (p.running ? 1 : 0) >= server.config.queue_size
+    if _ws_waiting(p) + (p.running ? 1 : 0) >= _executor_queue_size(server.executor)
         Threads.atomic_add!(server.runtime.ws_dropped, UInt64(1))
         @log_warn "WebSocket message dropped: ordered queue full conn_id=$conn_id"
         return nothing
@@ -452,13 +413,13 @@ function _ws_submit_next!(server::AbstractServer, conn_id::Int, p::Kernel.WSPend
     empty!(p.queue)
     p.head = 1
     p.running = false
-    delete!(server.runtime.ws_pending, conn_id)
+    delete!(server.runtime.ws.pending, conn_id)
     return nothing
 end
 
 # Called on the poll thread after an ordered message completed (reply sent).
 function _ws_finish_message!(server::AbstractServer, conn_id::Int)
-    p = get(server.runtime.ws_pending, conn_id, nothing)
+    p = get(server.runtime.ws.pending, conn_id, nothing)
     p === nothing && return nothing
     _ws_submit_next!(server, conn_id, p)
     return nothing
@@ -477,7 +438,7 @@ function on_connection_close(server::AbstractServer, conn::MgConnection, ::Ptr{C
         push!(server.runtime.conn_pool, st)
     end
     if conn_id != 0
-        delete!(server.runtime.ws_pending, conn_id)
+        delete!(server.runtime.ws.pending, conn_id)
         close_ws!(server, conn_id)
     end
     # Abort any active stream on this connection: unblocks the producer.
@@ -486,22 +447,22 @@ function on_connection_close(server::AbstractServer, conn::MgConnection, ::Ptr{C
 end
 
 function close_ws!(server::AbstractServer, conn_id::Int)
-    delete!(server.runtime.ws_pending, conn_id)
+    delete!(server.runtime.ws.pending, conn_id)
     entry = nothing
-    lock(server.runtime.ws_lock)
+    lock(server.runtime.ws.lock)
     try
-        entry = pop!(server.runtime.ws_clients, conn_id, nothing)
+        entry = pop!(server.runtime.ws.clients, conn_id, nothing)
     finally
-        unlock(server.runtime.ws_lock)
+        unlock(server.runtime.ws.lock)
     end
     entry === nothing && return nothing
-    snap = _ws_bcast_remove(server.runtime.ws_bcast, entry.uri, conn_id)
-    if snap !== server.runtime.ws_bcast
-        lock(server.runtime.ws_lock)
+    snap = _ws_bcast_remove(server.runtime.ws.bcast, entry.uri, conn_id)
+    if snap !== server.runtime.ws.bcast
+        lock(server.runtime.ws.lock)
         try
-            server.runtime.ws_bcast = snap
+            server.runtime.ws.bcast = snap
         finally
-            unlock(server.runtime.ws_lock)
+            unlock(server.runtime.ws.lock)
         end
     end
     ws_close(server, server.router, conn_id, entry)
@@ -514,10 +475,10 @@ function ws_idle_sweep!(server::AbstractServer)
     now = time_ns()                       # monotonic; `last_active` is time_ns()
     timeout_ns = UInt64(server.config.ws_idle_timeout_ms) * UInt64(1_000_000)
     stale = server.runtime.scratch_ws_ids
-    lock(server.runtime.ws_lock)
+    lock(server.runtime.ws.lock)
     try
         empty!(stale)
-        for (id, entry) in server.runtime.ws_clients
+        for (id, entry) in server.runtime.ws.clients
             age = now > entry.last_active ? now - entry.last_active : UInt64(0)
             if age > timeout_ns
                 entry.closing = true
@@ -525,7 +486,7 @@ function ws_idle_sweep!(server::AbstractServer)
             end
         end
     finally
-        unlock(server.runtime.ws_lock)
+        unlock(server.runtime.ws.lock)
     end
     for id in stale
         conn = get(server.runtime.connections, id, nothing)
@@ -546,16 +507,19 @@ queue the worker pool uses, so it is sent on the poll/callback thread and is
 safe to call from any task). Idle/closed clients are skipped naturally: a stale
 conn id is dropped when drained.
 """
-function broadcastws(server::AbstractServer, path::AbstractString, data::AbstractString)
-    exec = server.executor
-    exec isa AsyncExecutor || return nothing
+broadcastws(server::AbstractServer, path::AbstractString, data::AbstractString) =
+    _broadcastws(server, server.executor, path, data)
+@inline _broadcastws(::AbstractServer, ::AbstractExecutor, ::AbstractString, ::AbstractString) =
+    nothing
+function _broadcastws(server::AbstractServer, exec::AsyncExecutor,
+                      path::AbstractString, data::AbstractString)
     _ring_isopen(exec.replies) || return nothing
     ids = nothing
-    lock(server.runtime.ws_lock)
+    lock(server.runtime.ws.lock)
     try
-        ids = get(server.runtime.ws_bcast, path, nothing)
+        ids = get(server.runtime.ws.bcast, path, nothing)
     finally
-        unlock(server.runtime.ws_lock)
+        unlock(server.runtime.ws.lock)
     end
     ids === nothing && return nothing
     frame = Message(String(data))
@@ -581,15 +545,20 @@ the poll thread (i.e. inside a handler). A closed/stale client is skipped.
 function sendws(server::AbstractServer, client::Kernel.WSClient, data)
     tagged = tag_ws(client.id, data)
     tagged === nothing && return nothing
-    exec = server.executor
-    if exec isa AsyncExecutor
-        _offer_reply!(exec, tagged) ||
-            Threads.atomic_add!(server.runtime.ws_dropped, UInt64(1))
-    else
-        conn = get(server.runtime.connections, client.id, nothing)
-        conn === nothing && return nothing
-        send_ws_frame!(conn, tagged.message)
-    end
+    _sendws(server, server.executor, tagged)
+    return nothing
+end
+
+@inline function _sendws(server::AbstractServer, exec::AsyncExecutor, tagged)
+    _offer_reply!(exec, tagged) ||
+        Threads.atomic_add!(server.runtime.ws_dropped, UInt64(1))
+    return nothing
+end
+
+@inline function _sendws(server::AbstractServer, ::AbstractExecutor, tagged)
+    conn = get(server.runtime.connections, tagged.id, nothing)
+    conn === nothing && return nothing
+    send_ws_frame!(conn, tagged.message)
     return nothing
 end
 

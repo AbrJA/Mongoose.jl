@@ -190,7 +190,7 @@ end
             resp = HTTP.get("http://127.0.0.1:$port/ws/hook"; status_exception=false)
             @test resp.status == 426
             @test opened[] == false
-            @test isempty(s.runtime.ws_clients)
+            @test isempty(s.runtime.ws.clients)
         end
     end
 
@@ -205,7 +205,7 @@ end
         with_server(s) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/ws/idle") do ws
                 dropped = wait_until(timeout=6.0) do
-                    isempty(s.runtime.ws_clients) && isempty(s.runtime.connections)
+                    isempty(s.runtime.ws.clients) && isempty(s.runtime.connections)
                 end
                 @test dropped
                 @test closed[]

@@ -1,11 +1,10 @@
 @testset "ServerConfig" begin
     @testset "config stores tuning parameters" begin
         app = App(2; max_body_bytes=1024, poll_timeout_ms=5)
-        @test app.config.workers == 2
+        @test app.executor.workers == 2
         @test app.config.max_body_bytes == 1024
         @test app.config.poll_timeout_ms == 5
         @test app.config isa Mongoose.ServerConfig
-        @test app.config.workers == 2
     end
 
     @testset "config validates parameters" begin
@@ -17,12 +16,11 @@
     @testset "executor injection" begin
         app = App(executor=AsyncExecutor(2, 256))
         @test app.executor isa AsyncExecutor
-        @test app.config.workers == 2
-        @test app.config.queue_size == 256
+        @test app.executor.workers == 2
+        @test app.executor.queue_size == 256
 
         sync = App(executor=SyncExecutor())
         @test sync.executor isa SyncExecutor
-        @test sync.config.workers == 0
 
         # Async sugar: positional workers, queue_size kwarg.
         @test App(2).executor isa AsyncExecutor
@@ -31,19 +29,25 @@
         @test_throws Mongoose.ServerError App(-1)
     end
 
-    @testset "dev_world flag" begin
-        @test App().config.dev_world == false
-        @test App(1; dev_world=true).config.dev_world == true
+    @testset "server_stats" begin
+        sync = App()
+        s = Mongoose.server_stats(sync)
+        @test s.connections == 0 && s.ws_clients == 0 && s.streams == 0
+        @test s.inflight == 0 && s.queue_depth == 0 && s.bg_tasks == 0 && s.ws_dropped == 0
+        async = App(2; queue_size=16)
+        a = Mongoose.server_stats(async)
+        @test a.connections == 0 && a.inflight == 0 && a.queue_depth == 0
+    end
+
+    @testset "dev_world flag lives on the executor" begin
         exec = AsyncExecutor(1, 4; dev_world=true)
         @test exec.dev_world
         app = App(executor=exec)
-        Mongoose.start!(exec, app)
-        @test exec.dev_world                    # executor flag wins over config default
-        Mongoose.stop!(exec)
+        @test app.executor.dev_world
         app2 = App(1; dev_world=true)
-        Mongoose.start!(app2.executor, app2)
         @test app2.executor.dev_world
-        Mongoose.stop!(app2.executor)
+        sync = App(dev_world=true)              # sync has no worker loop; no-op
+        @test sync.executor isa SyncExecutor
     end
 end
 

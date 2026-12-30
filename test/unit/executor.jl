@@ -10,9 +10,11 @@ end
 (j::_ReplyJob)() = Mongoose.Kernel.WSMessageReply(j.id, Message("x"))
 
 @testset "Executor contract" begin
-    # SyncExecutor runs jobs inline.
+    # SyncExecutor runs jobs inline and reports acceptance like every executor.
     s = SyncExecutor()
-    @test submit!(s, () -> 42) == 42
+    ran = Ref(false)
+    @test submit!(s, () -> (ran[] = true; 42)) === true
+    @test ran[]
     @test haspending(s) == false
 
     # Missing capabilities fail loudly.
@@ -49,6 +51,13 @@ end
     submit!(fe3, () -> 1)
     stop!(fe3)
     @test !haspending(fe3)
+
+    # Typed jobs are accepted by the deterministic executor too.
+    struct _FakeJob <: Mongoose.Kernel.AbstractJob end
+    (::_FakeJob)() = 7
+    fe4 = FakeExecutor()
+    @test submit!(fe4, _FakeJob()) === true
+    @test run!(fe4) == Any[7]
 end
 
 
