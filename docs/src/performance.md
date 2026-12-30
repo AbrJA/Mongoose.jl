@@ -61,20 +61,30 @@ start!(app; port=8080)        # binds, then freezes/compiles the route table
 - **Sync or async.** `App()` runs handlers inline (lowest overhead, one slow
   handler blocks the loop); `App(N)` runs a bounded pool with backpressure,
   per-request timeouts, and thread-safe reply delivery. Use async when handlers
-  do I/O. For a runtime-chosen executor, inject it explicitly
-  (`App(executor=AsyncExecutor(n))`) so the App type stays concrete.
+  do I/O or CPU work. Replies wake the poll loop via `mg_wakeup` (coalesced per
+  batch) and are flushed immediately; request deadlines are poll-loop timers.
+  Run `julia -t N` and leave headroom for the poll loop: a good CPU-bound
+  starting point is `App(max(1, Threads.nthreads() - 1))`, tuned with the
+  executor queue/inflight gauges. For a runtime-chosen executor, inject it
+  explicitly (`App(executor=AsyncExecutor(n))`) so the App type stays concrete.
+  The worker pool uses bounded lock-free ring queues (true non-blocking
+  `submit!`/`_offer_reply!`), typed job/reply structs (no per-request
+  closure/world-age lookup), and padded per-worker inflight counters.
+  `dev_world=true` opts into `Base.invokelatest` for Revise/hot-reload work.
 - **Scoped middleware is cheap.** `route!(...; middleware=(a, b))`,
   `group(...)`, and `use(...; paths=["/api"])` all run through the tuple
   pipeline; route-scoped middleware adds no allocation over an unscoped route.
 - **DI is typed.** `App(services=(db=pool,))` sets a typed `Request` field;
   read it with `withservices(req) do svcs … end` for type-stable access.
-- **Timeouts bound the client, not the handler.** `request_timeout_ms` answers
-  `504` after the deadline, but Julia tasks cannot be killed: the handler keeps
-  running and is tracked as a runaway. Once `max_bg_tasks` (default: 4×workers)
-  runaways accumulate, new timed requests are shed with `503` +
-  `Retry-After`. Make handlers self-bounding (DB/HTTP client timeouts,
-  cancellation flags) for real resource limits; `mongoose_bg_tasks` exposes the
-  runaway gauge.
+- **Timeouts bound the client, not the handler.** `request_timeout_ms` is a
+  poll-loop deadline (no per-request task is spawned) that answers `504` and
+  discards the handler's late reply by monotonic connection id. Julia tasks
+  cannot be killed: the handler keeps occupying its worker until it returns.
+  Such timed-out handlers, plus registered `background` tasks, count toward
+  `max_bg_tasks` (default: 4×workers); once that cap is reached, new timed
+  requests are shed with `503` + `Retry-After`. Make handlers self-bounding
+  (DB/HTTP client timeouts, cancellation flags) for real resource limits;
+  `mongoose_bg_tasks` exposes the gauge.
 - **Limits protect the loop.** `header_timeout_ms` closes clients that stall
   before sending a request; `max_connections` refuses beyond the cap; bodies
   over `max_body_bytes` answer `413`. Configured body limits above the C

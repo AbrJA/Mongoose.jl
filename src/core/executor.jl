@@ -5,9 +5,10 @@
     concurrency policy (inline vs worker pool), backpressure, and lifecycle of
     execution, so the transport and `App` never see `Channel`s or `Task`s.
 
-    Handler jobs are closures `() → Union{Nothing, <:Tagged}` producing the
-    reply to deliver (or `nothing` to drop). The executor only runs them and
-    ships replies; it never interprets `Request`/`Response`/`Intent`.
+    Job payloads are typed command structs (`<: AbstractJob`, callable
+    functors) or closures producing the reply to deliver (or `nothing` to
+    drop). The executor only runs them and ships replies; it never interprets
+    `Request`/`Response`/`Intent`.
 
     Reference implementations:
     - `SyncExecutor` — runs each job inline on the calling thread.
@@ -24,6 +25,15 @@
 """
 abstract type AbstractExecutor end
 
+"""
+    AbstractJob — a typed executor job (callable command object).
+
+    Concrete jobs live in the transport layer and capture their server/request
+    types as parameters, so the worker's dynamic dispatch at the queue boundary
+    specializes the job call statically instead of going through `invokelatest`.
+"""
+abstract type AbstractJob end
+
 # --- Reply payloads (the executor's reply-queue contract) ---
 
 """
@@ -35,6 +45,7 @@ abstract type AbstractExecutor end
     queue without erasing `P` at the poll-thread boundary.
 """
 struct StreamStart
+    id::Int
     chan::Channel{Union{Vector{UInt8},Nothing}}
     status::Int
     content_type::String
@@ -51,13 +62,14 @@ end
     async jobs just to append transport-owned headers.
 """
 struct HTTPReply
+    id::Int
     response::Response
     rid::Union{String,UInt64}
     close::Bool
 end
 
 """Payloads that can travel through an executor's reply queue."""
-const ReplyPayload = Union{Message,WSOrderedReply,Response,StreamStart,HTTPReply}
+const ReplyPayload = Union{HTTPReply,StreamStart,WSOrderedReply,WSMessageReply}
 
 # --- Reference implementation: inline execution ---
 
@@ -69,6 +81,7 @@ const ReplyPayload = Union{Message,WSOrderedReply,Response,StreamStart,HTTPReply
 struct SyncExecutor <: AbstractExecutor end
 
 submit!(::SyncExecutor, job::F) where {F<:Function} = job()
+submit!(::SyncExecutor, job::AbstractJob) = job()
 start!(::SyncExecutor, app) = nothing
 stop!(::SyncExecutor) = nothing
 

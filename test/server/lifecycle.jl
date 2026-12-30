@@ -116,12 +116,13 @@ end
         resp = HTTP.get("http://127.0.0.1:$port/slow"; status_exception=false, retry=false)
         @test resp.status == 504
 
-        # The timed-out handler task is tracked, not silently dropped; it
-        # finishes on its own in the background.
-        @test length(app.runtime.bg_tasks) == 1
-        @test !istaskdone(app.runtime.bg_tasks[1])   # still running (sleep 1.0)
-        @test timedwait(() -> istaskdone(app.runtime.bg_tasks[1]), 5.0;
-                       pollint=0.01) == :ok
+        # The timed-out handler keeps occupying its worker until it returns;
+        # no detached task is spawned, and the late reply is discarded by id.
+        @test app.runtime.runaways[] == 1
+        @test app.executor.inflight[] == 1
+        @test isempty(app.runtime.bg_tasks)
+        @test timedwait(() -> app.runtime.runaways[] == 0 && app.executor.inflight[] == 0,
+                        5.0; pollint=0.01) == :ok
 
         resp2 = HTTP.get("http://127.0.0.1:$port/fast"; status_exception=false)
         @test resp2.status == 200

@@ -21,23 +21,104 @@ end
 
 # --- Connection tracking ---
 
-@inline function ws_touch!(server::AbstractServer, conn_id::Int)
-    lock(server.runtime.ws_lock) do
+@inline function ws_touch_id!(server::AbstractServer, conn_id::Int, now::UInt64)
+    lock(server.runtime.ws_lock)
+    try
         entry = get(server.runtime.ws_clients, conn_id, nothing)
-        entry === nothing && return
-        entry.last_active = time()
+        entry === nothing || (entry.last_active = now)
+    finally
+        unlock(server.runtime.ws_lock)
     end
+    return nothing
+end
+
+@inline ws_touch!(server::AbstractServer, conn_id::Int) =
+    ws_touch_id!(server, conn_id, time_ns())
+
+# Resolve a WS generation id to its client and refresh last_active under one lock.
+@inline function _ws_touch_get(server::AbstractServer, id::Int)
+    now = time_ns()
+    lock(server.runtime.ws_lock)
+    try
+        wsc = get(server.runtime.ws_clients, id, nothing)
+        wsc === nothing && return nothing
+        wsc.last_active = now
+        return wsc
+    finally
+        unlock(server.runtime.ws_lock)
+    end
+end
+
+@inline function ws_touch_conn!(server::AbstractServer, conn::MgConnection)
+    now = time_ns()
+    cst = get(server.runtime.conns, conn, nothing)
+    cst === nothing && return nothing
+    id = cst.ws_id
+    id == 0 && return nothing
+    lock(server.runtime.ws_lock)
+    try
+        entry = get(server.runtime.ws_clients, id, nothing)
+        entry === nothing || (entry.last_active = now)
+    finally
+        unlock(server.runtime.ws_lock)
+    end
+    return nothing
 end
 
 # Monotonic per-server connection id (shared with HTTP async requests).
 @inline _next_conn_id(server::AbstractServer)::Int =
     Int(Threads.atomic_add!(server.runtime.conn_seq, UInt64(1)) + UInt64(1))
 
+# Broadcast snapshots are copy-on-write: published path vectors are never
+# mutated, so broadcastws can read them outside the lock without allocation
+# under contention. Register/close run on the poll thread (single writer).
+function _ws_bcast_add(snap::Dict{String,Vector{Int}}, uri::String, id::Int)
+    old = get(snap, uri, nothing)
+    if old === nothing
+        ids = Int[id]
+    else
+        ids = Vector{Int}(undef, length(old) + 1)
+        copyto!(ids, 1, old, 1, length(old))
+        ids[end] = id
+    end
+    new = copy(snap)
+    new[uri] = ids
+    return new
+end
+
+function _ws_bcast_remove(snap::Dict{String,Vector{Int}}, uri::String, id::Int)
+    old = get(snap, uri, nothing)
+    old === nothing && return snap
+    k = findfirst(==(id), old)
+    k === nothing && return snap
+    if length(old) == 1
+        new = copy(snap)
+        delete!(new, uri)
+        return new
+    end
+    ids = Vector{Int}(undef, length(old) - 1)
+    w = 0
+    @inbounds for x in old
+        x == id && continue
+        w += 1
+        ids[w] = x
+    end
+    new = copy(snap)
+    new[uri] = ids
+    return new
+end
+
 @inline function ws_register!(server::AbstractServer, id::Int, conn::MgConnection,
                               wsc::Kernel.WSConn)
-    lock(server.runtime.ws_lock) do
+    cst = _conn_state!(server, conn)
+    snap = _ws_bcast_add(server.runtime.ws_bcast, wsc.uri, id)
+    lock(server.runtime.ws_lock)
+    try
         server.runtime.ws_clients[id] = wsc
-        server.runtime.ws_gen_ids[conn] = id
+        server.runtime.ws_bcast = snap
+        cst.ws_id = id
+    finally
+        unlock(server.runtime.ws_lock)
     end
     # Track the connection so idle sweeps can send close frames in sync mode
     # too (async mode also inserts it, but the mapping is mode-agnostic now).
@@ -66,9 +147,8 @@ end
 
 # Generation id for reply routing: a stale worker reply cannot hit a reused pointer.
 @inline function ws_id_of(server::AbstractServer, conn::MgConnection)::Int
-    return lock(server.runtime.ws_lock) do
-        get(server.runtime.ws_gen_ids, conn, 0)
-    end
+    cst = get(server.runtime.conns, conn, nothing)
+    return cst === nothing ? 0 : cst.ws_id
 end
 
 # --- Upgrade ---
@@ -202,7 +282,7 @@ function (d::_WSUpgradeDispatch)(route_idx::Int, endpoint, params)
         send_stream_response!(d.server, d.conn, res)
     elseif res isa Response
         echoed = _echo_conn_close!(res, req)
-        send_http_response!(d.conn, echoed, resolve_request_id(req, d.server))
+        _send_http_response!(d.server, d.conn, echoed, resolve_request_id(req, d.server))
         _response_wants_close(echoed) && mgjl_conn_close_after_send(d.conn)
     end
     return true
@@ -252,7 +332,7 @@ function on_ws_control(server::AbstractServer, conn::MgConnection, ev_data::Ptr{
     end
     # Keep-alive bookkeeping only; mongoose already auto-replies PING/CLOSE.
     if op == WS_OP_PING || op == WS_OP_PONG
-        id = ws_id_of(server, conn); id != 0 && ws_touch!(server, id)
+        ws_touch_conn!(server, conn)
     end
     return nothing
 end
@@ -261,10 +341,6 @@ end
 
 function on_ws_message(server::AbstractServer, conn::MgConnection, ev_data::Ptr{Cvoid})
     msg = MgWsMessage(ev_data)
-    conn_id = ws_id_of(server, conn)
-    conn_id == 0 && return
-    ws_touch!(server, conn_id)
-
     if (msg.flags & 0x70) != 0
         mgjl_ws_close(conn, 1002, "WebSocket RSV bit set")
         return
@@ -281,9 +357,11 @@ function on_ws_message(server::AbstractServer, conn::MgConnection, ev_data::Ptr{
         mgjl_ws_close(conn, 1007, "WebSocket invalid UTF-8")
         return
     end
-    wsc = lock(server.runtime.ws_lock) do
-        get(server.runtime.ws_clients, conn_id, nothing)
-    end
+    cst = get(server.runtime.conns, conn, nothing)
+    cst === nothing && return
+    conn_id = cst.ws_id
+    conn_id == 0 && return
+    wsc = _ws_touch_get(server, conn_id)
     wsc === nothing && return
 
     if server.executor isa AsyncExecutor
@@ -291,14 +369,14 @@ function on_ws_message(server::AbstractServer, conn::MgConnection, ev_data::Ptr{
         tagged = Kernel.Tagged(conn_id, Kernel.Intent(ws_msg, wsc.uri, wsc))
         if server.config.ws_ordered
             _ws_enqueue_ordered!(server, tagged)
-        elseif !submit!(server.executor, () -> invoke_ws(server, tagged))
+        elseif !submit!(server.executor, WSJob(server, tagged))
             @log_warn "WebSocket message dropped: worker queue full conn_id=$conn_id"
         end
     else
         tagged = Kernel.Tagged(conn_id, Kernel.Intent(ws_msg, wsc.uri, wsc))
         result = invoke_ws(server, tagged)
         if result !== nothing
-            send_ws_frame!(conn, result.payload)
+            send_ws_frame!(conn, result.message)
         end
     end
 end
@@ -307,7 +385,13 @@ end
 # One handler job in flight per connection; the next message is submitted only
 # after the poll thread has sent the previous reply (RFC 6455 §5.4 ordering).
 
-struct _WSOrderedJob{S,T} <: Function
+struct WSJob{S,T} <: Kernel.AbstractJob
+    server::S
+    tagged::T
+end
+@inline (j::WSJob)() = invoke_ws(j.server, j.tagged)
+
+struct _WSOrderedJob{S,T} <: Kernel.AbstractJob
     server::S
     tagged::T
 end
@@ -316,14 +400,14 @@ end
     msg::Union{Nothing,Message} = nothing
     try
         r = invoke_ws(j.server, j.tagged)
-        if r isa Kernel.Tagged{Kernel.ReplyPayload} && r.payload isa Message
-            msg = r.payload
+        if r isa Kernel.WSMessageReply
+            msg = r.message
         end
     catch e
         @log_error "WebSocket message error uri=$(j.tagged.payload.uri)" e catch_backtrace()
     end
     # Always returns a completion marker so a failure cannot stall the queue.
-    return Kernel.Tagged{Kernel.ReplyPayload}(j.tagged.id, Kernel.WSOrderedReply(msg))
+    return Kernel.WSOrderedReply(j.tagged.id, msg)
 end
 
 @inline _ws_waiting(p::Kernel.WSPending)::Int = length(p.queue) - p.head + 1
@@ -383,30 +467,43 @@ end
 # --- Connection Close ---
 
 function on_connection_close(server::AbstractServer, conn::MgConnection, ::Ptr{Cvoid})
-    delete!(server.runtime.conn_times, conn)
-    delete!(server.runtime.awaiting_body, conn)
-    delete!(server.runtime.awaiting_headers, conn)
-    delete!(server.runtime.conn_addr, conn)
-    delete!(server.runtime.conn_http10, conn)
-    conn_id = lock(server.runtime.ws_lock) do
-        id = get(server.runtime.ws_gen_ids, conn, 0)
-        delete!(server.runtime.ws_gen_ids, conn)
-        id
+    st = pop!(server.runtime.conns, conn, nothing)
+    req_id = st === nothing ? 0 : st.req_id
+    conn_id = st === nothing ? 0 : st.ws_id
+    req_id != 0 && delete!(server.runtime.connections, req_id)
+    conn_id != 0 && delete!(server.runtime.connections, conn_id)
+    if st !== nothing
+        reset_conn_state!(st)
+        push!(server.runtime.conn_pool, st)
     end
-    conn_id != 0 && delete!(server.runtime.ws_pending, conn_id)
-    conn_id != 0 && close_ws!(server, conn_id)
-    filter!(kv -> kv.second != conn, server.runtime.connections)
+    if conn_id != 0
+        delete!(server.runtime.ws_pending, conn_id)
+        close_ws!(server, conn_id)
+    end
     # Abort any active stream on this connection: unblocks the producer.
-    st = pop!(server.runtime.streams, Int(conn), nothing)
-    st !== nothing && close(st.channel)
+    ast = pop!(server.runtime.streams, Int(conn), nothing)
+    ast !== nothing && close(ast.channel)
 end
 
 function close_ws!(server::AbstractServer, conn_id::Int)
     delete!(server.runtime.ws_pending, conn_id)
-    entry = lock(server.runtime.ws_lock) do
-        pop!(server.runtime.ws_clients, conn_id, nothing)
+    entry = nothing
+    lock(server.runtime.ws_lock)
+    try
+        entry = pop!(server.runtime.ws_clients, conn_id, nothing)
+    finally
+        unlock(server.runtime.ws_lock)
     end
     entry === nothing && return nothing
+    snap = _ws_bcast_remove(server.runtime.ws_bcast, entry.uri, conn_id)
+    if snap !== server.runtime.ws_bcast
+        lock(server.runtime.ws_lock)
+        try
+            server.runtime.ws_bcast = snap
+        finally
+            unlock(server.runtime.ws_lock)
+        end
+    end
     ws_close(server, server.router, conn_id, entry)
     return nothing
 end
@@ -414,18 +511,21 @@ end
 # --- WS Idle Sweep ---
 
 function ws_idle_sweep!(server::AbstractServer)
-    now = time()
-    # `last_active` is `time()` (seconds); the config is milliseconds.
-    timeout = server.config.ws_idle_timeout_ms / 1000.0
-    stale = lock(server.runtime.ws_lock) do
-        ids = Int[]
+    now = time_ns()                       # monotonic; `last_active` is time_ns()
+    timeout_ns = UInt64(server.config.ws_idle_timeout_ms) * UInt64(1_000_000)
+    stale = server.runtime.scratch_ws_ids
+    lock(server.runtime.ws_lock)
+    try
+        empty!(stale)
         for (id, entry) in server.runtime.ws_clients
-            if (now - entry.last_active) > timeout
+            age = now > entry.last_active ? now - entry.last_active : UInt64(0)
+            if age > timeout_ns
                 entry.closing = true
-                push!(ids, id)
+                push!(stale, id)
             end
         end
-        return ids
+    finally
+        unlock(server.runtime.ws_lock)
     end
     for id in stale
         conn = get(server.runtime.connections, id, nothing)
@@ -434,6 +534,7 @@ function ws_idle_sweep!(server::AbstractServer)
         # loop then runs the real close path (epoll DEL + closesocket).
         mgjl_ws_close(conn, 1001, "WebSocket idle timeout")
     end
+    empty!(stale)
 end
 
 """
@@ -448,16 +549,21 @@ conn id is dropped when drained.
 function broadcastws(server::AbstractServer, path::AbstractString, data::AbstractString)
     exec = server.executor
     exec isa AsyncExecutor || return nothing
-    isopen(exec.replies) || return nothing
-    ids = lock(server.runtime.ws_lock) do
-        Int[id for (id, e) in server.runtime.ws_clients if e.uri == path]
+    _ring_isopen(exec.replies) || return nothing
+    ids = nothing
+    lock(server.runtime.ws_lock)
+    try
+        ids = get(server.runtime.ws_bcast, path, nothing)
+    finally
+        unlock(server.runtime.ws_lock)
     end
+    ids === nothing && return nothing
     frame = Message(String(data))
     for id in ids
-        tagged = Kernel.Tagged{Kernel.ReplyPayload}(id, frame)
+        reply = Kernel.WSMessageReply(id, frame)
         # Non-blocking: a full reply queue drops the frame for that client
         # rather than stalling the caller (which may be a request handler).
-        _offer_reply!(exec, tagged) ||
+        _offer_reply!(exec, reply) ||
             Threads.atomic_add!(server.runtime.ws_dropped, UInt64(1))
     end
     return nothing
@@ -482,7 +588,7 @@ function sendws(server::AbstractServer, client::Kernel.WSClient, data)
     else
         conn = get(server.runtime.connections, client.id, nothing)
         conn === nothing && return nothing
-        send_ws_frame!(conn, tagged.payload)
+        send_ws_frame!(conn, tagged.message)
     end
     return nothing
 end
@@ -638,7 +744,7 @@ end
 invoke_ws(server::AbstractServer, request::Kernel.Tagged{Kernel.Intent}) =
     ws_message(server, server.router, request)
 
-tag_ws(id, res::Message)        = Kernel.Tagged{Kernel.ReplyPayload}(id, res)
+tag_ws(id, res::Message)        = Kernel.WSMessageReply(id, res)
 tag_ws(id, res::String)         = tag_ws(id, Message(res))
 tag_ws(id, res::Vector{UInt8})  = tag_ws(id, Message(res))
 tag_ws(id, ::Nothing)           = nothing

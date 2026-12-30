@@ -30,6 +30,21 @@
         @test_throws Mongoose.ServerError App(0)
         @test_throws Mongoose.ServerError App(-1)
     end
+
+    @testset "dev_world flag" begin
+        @test App().config.dev_world == false
+        @test App(1; dev_world=true).config.dev_world == true
+        exec = AsyncExecutor(1, 4; dev_world=true)
+        @test exec.dev_world
+        app = App(executor=exec)
+        Mongoose.start!(exec, app)
+        @test exec.dev_world                    # executor flag wins over config default
+        Mongoose.stop!(exec)
+        app2 = App(1; dev_world=true)
+        Mongoose.start!(app2.executor, app2)
+        @test app2.executor.dev_world
+        Mongoose.stop!(app2.executor)
+    end
 end
 
 
@@ -53,6 +68,7 @@ end
     @test App(2).config.max_bg_tasks == 8          # auto: 4×workers
     @test App(3; max_bg_tasks=5).config.max_bg_tasks == 5
     @test_throws Mongoose.ServerError App(max_bg_tasks=-1)
+    @test_throws Mongoose.ServerError App(2; request_timeout_ms=-1)
     @test App().config.max_header_bytes == Mongoose.DEFAULT_MAX_HEADER_BYTES
     @test_throws Mongoose.ServerError App(body_timeout_ms=-1)
     @test_throws Mongoose.ServerError App(max_header_bytes=-1)

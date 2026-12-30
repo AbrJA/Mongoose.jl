@@ -349,13 +349,18 @@ Return the raw request body.
 # ── Multipart form data parsing ──────────────────────────────────────────────
 
 """
-    MultipartFile — Represents a file uploaded via multipart/form-data.
+    MultipartFile{V<:AbstractVector{UInt8}} — Represents a file uploaded via
+    multipart/form-data.
+
+    `data` is typically a zero-copy view (`SubArray`) into the request body
+    rather than a copied `Vector{UInt8}`; use `Vector(file.data)` when an owned
+    mutable buffer is required.
 """
-struct MultipartFile
+struct MultipartFile{V<:AbstractVector{UInt8}}
     name::String           # Form field name
     filename::String       # Original filename
     content_type::String   # MIME type
-    data::Vector{UInt8}    # File content
+    data::V                # File content (often a view into req.body)
 end
 
 Base.show(io::IO, f::MultipartFile) =
@@ -714,7 +719,7 @@ end
 # --- Byte-level multipart framing (RFC 2046 §5.1.1 / RFC 7578) ---
 
 @inline function _delimiter_at(bytes::AbstractVector{UInt8}, i::Int,
-                               boundary::Vector{UInt8})::Tuple{UInt8,Int}
+                               boundary::AbstractVector{UInt8})::Tuple{UInt8,Int}
     n = length(bytes)
     m = length(boundary)
     (i + m + 1 <= n) || return (0, 0)
@@ -748,23 +753,23 @@ end
 
 # Find the next delimiter at/after `line_start` (start of current line).
 function _find_delimiter(bytes::AbstractVector{UInt8}, line_start::Int,
-                         boundary::Vector{UInt8})
+                         boundary::AbstractVector{UInt8})
     n = length(bytes)
     if line_start <= n
         kind, after = _delimiter_at(bytes, line_start, boundary)
         kind == 0 || return (line_start, kind, after)
     end
-    i = line_start
-    while i + 1 <= n
-        if bytes[i] == UInt8('\r') && bytes[i + 1] == UInt8('\n')
+    i = findnext(==(UInt8('\r')), bytes, line_start)
+    while i !== nothing
+        if i + 1 <= n && bytes[i + 1] == UInt8('\n')
             j = i + 2
             if j + 1 <= n && bytes[j] == UInt8('-') && bytes[j + 1] == UInt8('-')
                 kind, after = _delimiter_at(bytes, j, boundary)
                 kind == 0 || return (j, kind, after)
             end
-            i += 2
+            i = findnext(==(UInt8('\r')), bytes, i + 2)
         else
-            i += 1
+            i = findnext(==(UInt8('\r')), bytes, i + 1)
         end
     end
     return nothing
@@ -772,19 +777,19 @@ end
 
 function _find_header_end(bytes::AbstractVector{UInt8}, start::Int)
     n = length(bytes)
-    i = start
-    while i + 3 <= n
-        if bytes[i] == UInt8('\r') && bytes[i + 1] == UInt8('\n') &&
+    i = findnext(==(UInt8('\r')), bytes, start)
+    while i !== nothing
+        if i + 3 <= n && bytes[i + 1] == UInt8('\n') &&
            bytes[i + 2] == UInt8('\r') && bytes[i + 3] == UInt8('\n')
             return i
         end
-        i += 1
+        i = findnext(==(UInt8('\r')), bytes, i + 1)
     end
     return nothing
 end
 
 function _parse_multipart_parts(data::AbstractVector{UInt8}, boundary::String)::Vector{Pair{String,Union{String,MultipartFile}}}
-    bbytes = Vector{UInt8}(codeunits(boundary))
+    bbytes = codeunits(boundary)
     n = length(data)
     n == 0 && throw(BadRequestError("Empty multipart body"))
     first_delim = _find_delimiter(data, 1, bbytes)
@@ -814,8 +819,7 @@ function _parse_multipart_parts(data::AbstractVector{UInt8}, boundary::String)::
         # preserved in order (duplicates included).
         if !(has_filename && isempty(filename))
             if has_filename
-                file_data = body_end >= body_start ?
-                    data[body_start:body_end] : UInt8[]
+                file_data = view(data, body_start:body_end)
                 push!(parts, Pair{String,Union{String,MultipartFile}}(name,
                     MultipartFile(name, filename, content_type, file_data)))
             else

@@ -158,7 +158,7 @@ route!(router, :get, "/users/:id::Int", (req, id) ->
 
 # Parse JSON request body with json()
 route!(router, :post, "/users", req -> begin
-    data = parsejson(req)  # returns Dict/Array from JSON
+    data = parsejson(req)  # JSON object (AbstractDict) / array
     json(Dict("created" => data["name"]); status=201)
 end)
 
@@ -647,7 +647,7 @@ app = App(parse(Int, get(ENV, "WORKERS", "4"));   # workers from the environment
     body_timeout_ms    = 30_000,          # max time to receive a request body
     max_header_bytes   = 64 * 1024,       # request-header cap
     send_buffer_bytes  = 1_048_576,       # unsent bytes/conn (streams + WS)
-    max_bg_tasks       = 0,               # 0 = auto (4×workers)
+    max_bg_tasks       = 0,               # 0 = auto (4×workers); runaway + background cap
     max_connections    = 10_000,          # refuse beyond this many open conns
 )
 

@@ -13,13 +13,13 @@ This is the single point of FFI→Julia boundary crossing for requests.
 """
 function adapt_request(msg::MgHttpMessage;
                        remote_addr::Union{Nothing,String}=nothing)::Request
-    method = parse_method(msg.method)
-    uri = to_string(msg.uri)
+    method = parse_method(msg_method(msg))
+    uri = to_string(msg_uri(msg))
     headers = _adapted_headers(msg)
     body = body_of(msg)
     path = Kernel._path_of(uri)
     # Query is parsed lazily from the raw string on first access.
-    return Request(method, uri, path, nothing, to_string(msg.query),
+    return Request(method, uri, path, nothing, to_string(msg_query(msg)),
                    headers, body, nothing, nothing, remote_addr)
 end
 
@@ -33,14 +33,14 @@ function adapt_request(msg::MgHttpMessage, method::Symbol, uri::String;
     headers = _adapted_headers(msg)
     body = body_of(msg)
     path = Kernel._path_of(uri)
-    return Request(method, uri, path, nothing, to_string(msg.query),
+    return Request(method, uri, path, nothing, to_string(msg_query(msg)),
                    headers, body, nothing, nothing, remote_addr)
 end
 
 # --- Request header normalization (RFC 9110 §5.3) / absolute-form Host ---
 
 @inline function _adapted_headers(msg::MgHttpMessage)::Headers
-    headers = Kernel._combine_request_headers(parse_headers(msg))
+    headers = parse_headers(msg)
     authority = _absolute_authority(msg)
     return authority === nothing ? headers : _with_host(headers, authority)
 end
@@ -57,7 +57,7 @@ end
 
 # RFC 9112 §3.2.2: absolute-form target authority (http/https URI).
 @inline function _absolute_authority(msg::MgHttpMessage)::Union{Nothing,String}
-    u = msg.uri
+    u = msg_uri(msg)
     len = Int(u.len)
     (u.buf == C_NULL || len < 8) && return nothing
     buf = u.buf
@@ -96,7 +96,7 @@ end
 
 # Mongoose de-chunks in place before MG_EV_HTTP_MSG; never decode msg.body
 # again (double decode is a parser differential).
-@inline body_of(msg::MgHttpMessage)::String = to_string(msg.body)
+@inline body_of(msg::MgHttpMessage)::String = to_string(msg_body(msg))
 
 # --- Remote address (peer IP for per-client rate limiting, logs, …) ---
 
@@ -117,10 +117,11 @@ Peer IP formatted once per connection (the formatting allocates a String) and
 cached until `MG_EV_CLOSE`. Poll-thread only.
 """
 @inline function cached_remote_addr(server::AbstractServer, conn::MgConnection)::Union{Nothing,String}
-    cached = get(server.runtime.conn_addr, conn, nothing)
+    st = _conn_state!(server, conn)
+    cached = st.addr
     cached !== nothing && return isempty(cached) ? nothing : cached
     addr = remote_addr_of(conn)
-    server.runtime.conn_addr[conn] = addr === nothing ? "" : addr
+    st.addr = addr === nothing ? "" : addr
     return addr
 end
 
@@ -160,21 +161,40 @@ Extract and normalize headers from C struct. Names are lowercased in a single pa
 """
 function parse_headers(msg::MgHttpMessage)::Headers
     # Count first so the vector is allocated exactly (requests typically carry
-    # 2–6 headers; the old sizehint(12) over-allocated every request).
+    # 2–6 headers; sizehint(12) over-allocated every request).
     n = 0
-    for h in msg.headers
+    for i in 1:MG_MAX_HTTP_HEADERS
+        h = msg_header_at(msg, i)
         (h.name.buf == C_NULL || h.name.len == 0) && break
         (h.val.buf != C_NULL && h.val.len > 0) && (n += 1)
     end
+    n == 0 && return Headers(Pair{String,String}[])
     pairs = Vector{Pair{String,String}}(undef, n)
-    i = 0
-    for h in msg.headers
+    m = 0
+    for i in 1:MG_MAX_HTTP_HEADERS
+        h = msg_header_at(msg, i)
         (h.name.buf == C_NULL || h.name.len == 0) && break
         if h.val.buf != C_NULL && h.val.len > 0
-            i += 1
-            @inbounds pairs[i] = lowercase_string(h.name) => to_string(h.val)
+            name = lowercase_string(h.name)
+            val = to_string(h.val)
+            # RFC 9110 §5.3: combine repeated field lines, except Set-Cookie.
+            if name != "set-cookie"
+                merged = false
+                @inbounds for k in 1:m
+                    if pairs[k].first == name
+                        sep = name == "cookie" ? "; " : ", "
+                        pairs[k] = name => (pairs[k].second * sep * val)
+                        merged = true
+                        break
+                    end
+                end
+                merged && continue
+            end
+            m += 1
+            @inbounds pairs[m] = name => val
         end
     end
+    m == n || resize!(pairs, m)
     return Headers(pairs)
 end
 

@@ -1,3 +1,14 @@
+# Typed jobs are defined before executor startup so workers spawned at a
+# later world age can invoke them on Julia 1.10 LTS (closures defined after
+# start! require dev_world=true / invokelatest).
+struct _SleepJob <: Mongoose.Kernel.AbstractJob end
+(::_SleepJob)() = sleep(5.0)
+
+struct _ReplyJob <: Mongoose.Kernel.AbstractJob
+    id::Int
+end
+(j::_ReplyJob)() = Mongoose.Kernel.WSMessageReply(j.id, Message("x"))
+
 @testset "Executor contract" begin
     # SyncExecutor runs jobs inline.
     s = SyncExecutor()
@@ -45,7 +56,7 @@ end
     # A worker stuck in a never-returning job must not hang stop! forever.
     exec = AsyncExecutor(1, 4)
     start!(exec, nothing)
-    submit!(exec, () -> sleep(5.0))
+    submit!(exec, _SleepJob())
     sleep(0.1)                          # let the worker pick up the job
     t0 = time()
     @test_logs (:warn, r"still running") stop!(exec; timeout=0.2)
@@ -55,7 +66,7 @@ end
     exec2 = AsyncExecutor(1, 1)
     start!(exec2, nothing)
     for i in 1:6
-        submit!(exec2, () -> Mongoose.Kernel.Tagged{Mongoose.Kernel.ReplyPayload}(i, Message("x")))
+        submit!(exec2, _ReplyJob(i))
     end
     ok = timedwait(10.0; pollint=0.05) do
         stop!(exec2; timeout=2.0)
@@ -66,11 +77,11 @@ end
 
 @testset "AsyncExecutor reply offer is non-blocking" begin
     exec = AsyncExecutor(1, 1)                      # no workers: fully deterministic
-    tagged = Mongoose.Kernel.Tagged{Mongoose.Kernel.ReplyPayload}(1, Message("x"))
-    @test Mongoose._offer_reply!(exec, tagged) === true
-    @test Mongoose._offer_reply!(exec, tagged) === false   # full → caller drops
-    @test take!(exec.replies) === tagged
-    @test Mongoose._offer_reply!(exec, tagged) === true
+    reply = Mongoose.Kernel.WSMessageReply(1, Message("x"))
+    @test Mongoose._offer_reply!(exec, reply) === true
+    @test Mongoose._offer_reply!(exec, reply) === false   # full → caller drops
+    @test Mongoose._ring_try_take!(exec.replies) === reply
+    @test Mongoose._offer_reply!(exec, reply) === true
 end
 
 @testset "worker supervisor respawns dead workers; submit! rejects when stopped" begin
@@ -87,4 +98,52 @@ end
     @test !istaskdone(exec.worker_tasks[1])
     Mongoose.stop!(exec)
     @test submit!(exec, () -> nothing) == false
+end
+
+
+@testset "RingBuffer bounds and FIFO (all capacities)" begin
+    for cap in (1, 2, 3, 5, 8)
+        r = Mongoose.RingBuffer{Int}(cap)
+        @test Mongoose._ring_count(r) == 0
+        for round in 1:3
+            for i in 1:cap
+                @test Mongoose._ring_try_put!(r, i) === true
+            end
+            @test Mongoose._ring_try_put!(r, 999) === false
+            @test Mongoose._ring_count(r) == cap
+            for i in 1:cap
+                @test Mongoose._ring_try_get!(r) == i
+            end
+            @test Mongoose._ring_try_get!(r) === nothing
+            @test Mongoose._ring_count(r) == 0
+        end
+        Mongoose._ring_close!(r)
+        @test Mongoose._ring_try_put!(r, 1) === false
+        @test Mongoose._ring_take!(r) === nothing
+    end
+end
+
+@testset "AsyncExecutor dev_world runs newer-world jobs" begin
+    exec = AsyncExecutor(1, 4; dev_world=true)
+    start!(exec, nothing)
+    @eval _mongoose_dev_world_probe() = 123
+    submit!(exec, () -> Mongoose.Kernel.WSMessageReply(_mongoose_dev_world_probe(), Message("d")))
+    reply = Mongoose._ring_take!(exec.replies)
+    @test reply.id == 123
+    stop!(exec)
+end
+
+
+@testset "RingBuffer wakes a blocked producer on consume" begin
+    r = Mongoose.RingBuffer{Int}(2)
+    @test Mongoose._ring_try_put!(r, 1) && Mongoose._ring_try_put!(r, 2)
+    t = Threads.@spawn Mongoose._ring_put!(r, 3)
+    sleep(0.05)
+    @test !istaskdone(t)
+    @test Mongoose._ring_try_take!(r) == 1
+    @test fetch(t) === true
+    @test Mongoose._ring_try_take!(r) == 2
+    @test Mongoose._ring_try_take!(r) == 3
+    @test Mongoose._ring_try_take!(r) === nothing
+    Mongoose._ring_close!(r)
 end
