@@ -113,7 +113,7 @@ function parsemultipart_each(f::F, req::Request) where {F}
     return nothing
 end
 
-parsemultipart_each(req::Request, f::F) where {F} = parsemultipart_each(f, req)
+parsemultipart_each(req::Request, f::Function) = parsemultipart_each(f, req)
 
 """
     parsemultipart_file(req, name="file") → Union{MultipartFile, Nothing}
