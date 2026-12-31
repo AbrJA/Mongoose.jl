@@ -43,9 +43,10 @@ end
 ```
 """
 function parsemultipart(req::Request)::Dict{String,Union{String,MultipartFile}}
+    data, boundary = _multipart_request(req)
     result = Dict{String,Union{String,MultipartFile}}()
-    for (name, value) in parsemultipart_parts(req)
-        result[name] = value
+    for part in _scan_multipart(data, boundary)
+        result[part.name] = _multipart_value(data, part)
     end
     return result
 end
@@ -77,13 +78,71 @@ end
 ```
 """
 function parsemultipart_parts(req::Request)::Vector{Pair{String,Union{String,MultipartFile}}}
+    data, boundary = _multipart_request(req)
+    scanned = _scan_multipart(data, boundary)
+    parts = Pair{String,Union{String,MultipartFile}}[]
+    sizehint!(parts, length(scanned))
+    for part in scanned
+        push!(parts, Pair{String,Union{String,MultipartFile}}(part.name,
+            _multipart_value(data, part)))
+    end
+    return parts
+end
+
+"""
+    parsemultipart_each(f, req)
+
+Parse a `multipart/form-data` request and call `f(name, value)` for each part in
+order, where `value` is a `String` or [`MultipartFile`](@ref). The whole body is
+validated before the first callback runs, so malformed requests throw without
+partial callbacks. Unselected file inputs (`filename=""`) are omitted.
+
+Supports do-block syntax:
+```julia
+parsemultipart_each(req) do name, value
+    # ...
+end
+```
+"""
+function parsemultipart_each(f::F, req::Request) where {F}
+    data, boundary = _multipart_request(req)
+    scanned = _scan_multipart(data, boundary)
+    for part in scanned
+        f(part.name, _multipart_value(data, part))
+    end
+    return nothing
+end
+
+parsemultipart_each(req::Request, f::F) where {F} = parsemultipart_each(f, req)
+
+"""
+    parsemultipart_file(req, name="file") → Union{MultipartFile, Nothing}
+
+Return the first uploaded file whose form field name equals `name`, or `nothing`
+when the request has no matching file. Text fields and other file names are
+ignored; the view in `MultipartFile.data` points into the request body. The
+whole multipart body is validated before returning, and unselected file inputs
+(`filename=""`) are omitted.
+"""
+function parsemultipart_file(req::Request, name::AbstractString="file")::Union{Nothing,MultipartFile}
+    data, boundary = _multipart_request(req)
+    for part in _scan_multipart(data, boundary)
+        if part.has_filename && part.name == name
+            return MultipartFile(part.name, part.filename, part.content_type,
+                view(data, part.body_start:part.body_end))
+        end
+    end
+    return nothing
+end
+
+function _multipart_request(req::Request)
     ct = get(req.headers, "content-type", "")
     ismediatype(ct, "multipart/form-data") ||
         throw(UnsupportedMediaTypeError("parsemultipart() requires Content-Type: multipart/form-data, got \"$ct\""))
     has_boundary, boundary = _find_media_type_param(ct, "boundary")
     (has_boundary && _valid_multipart_boundary(boundary)) ||
         throw(BadRequestError("Missing or invalid multipart boundary in Content-Type header"))
-    return _parse_multipart_parts(codeunits(req.body), boundary)
+    return codeunits(req.body), boundary
 end
 
 # --- Content-Disposition parameter parsing (byte-level) ---
@@ -315,14 +374,23 @@ function _find_header_end(bytes::AbstractVector{UInt8}, start::Int)
     return nothing
 end
 
-function _parse_multipart_parts(data::AbstractVector{UInt8}, boundary::String)::Vector{Pair{String,Union{String,MultipartFile}}}
+struct _MultipartPart
+    name::String
+    has_filename::Bool
+    filename::String
+    content_type::String
+    body_start::Int
+    body_end::Int
+end
+
+function _scan_multipart(data::AbstractVector{UInt8}, boundary::String)::Vector{_MultipartPart}
     bbytes = codeunits(boundary)
     n = length(data)
     n == 0 && throw(BadRequestError("Empty multipart body"))
     first_delim = _find_delimiter(data, 1, bbytes)
     first_delim === nothing && throw(BadRequestError("Multipart boundary not found"))
     _, first_kind, after = first_delim
-    parts = Pair{String,Union{String,MultipartFile}}[]
+    parts = _MultipartPart[]
     first_kind == 2 && return parts
     pos = after
     while true
@@ -342,21 +410,32 @@ function _parse_multipart_parts(data::AbstractVector{UInt8}, boundary::String)::
             di >= body_start + 2 || throw(BadRequestError("Malformed multipart delimiter"))
             body_end = di - 3
         end
-        # Unselected file inputs (filename="") are ignored; all other parts are
-        # preserved in order (duplicates included).
         if !(has_filename && isempty(filename))
-            if has_filename
-                file_data = view(data, body_start:body_end)
-                push!(parts, Pair{String,Union{String,MultipartFile}}(name,
-                    MultipartFile(name, filename, content_type, file_data)))
-            else
-                value = body_end >= body_start ?
-                    String(data[body_start:body_end]) : ""
-                push!(parts, Pair{String,Union{String,MultipartFile}}(name, value))
-            end
+            push!(parts, _MultipartPart(name, has_filename, filename, content_type,
+                body_start, body_end))
         end
         dkind == 2 && break
         pos = after
+    end
+    return parts
+end
+
+@inline function _multipart_value(data::AbstractVector{UInt8}, part::_MultipartPart)
+    if part.has_filename
+        return MultipartFile(part.name, part.filename, part.content_type,
+            view(data, part.body_start:part.body_end))
+    end
+    return part.body_end >= part.body_start ?
+        String(data[part.body_start:part.body_end]) : ""
+end
+
+function _parse_multipart_parts(data::AbstractVector{UInt8}, boundary::String)::Vector{Pair{String,Union{String,MultipartFile}}}
+    scanned = _scan_multipart(data, boundary)
+    parts = Pair{String,Union{String,MultipartFile}}[]
+    sizehint!(parts, length(scanned))
+    for part in scanned
+        push!(parts, Pair{String,Union{String,MultipartFile}}(part.name,
+            _multipart_value(data, part)))
     end
     return parts
 end
@@ -366,8 +445,8 @@ function _parse_multipart(data::AbstractVector{UInt8}, boundary::String)::Dict{S
     _valid_multipart_boundary(boundary) ||
         throw(BadRequestError("Invalid multipart boundary"))
     result = Dict{String,Union{String,MultipartFile}}()
-    for (name, value) in _parse_multipart_parts(data, boundary)
-        result[name] = value
+    for part in _scan_multipart(data, boundary)
+        result[part.name] = _multipart_value(data, part)
     end
     return result
 end

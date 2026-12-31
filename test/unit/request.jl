@@ -558,6 +558,57 @@ _mp_test_req(body::String, ct::String="multipart/form-data; boundary=B") =
         @test Mongoose.Kernel._extract_boundary("multipart/form-data; boundary=B") == "B"
         @test Mongoose.Kernel._extract_boundary("not a content type") == ""
     end
+
+    @testset "parsemultipart_each and parsemultipart_file" begin
+        allbytes = UInt8[1, 2, 3, 4]
+        body = String(vcat(
+            codeunits("--B\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n"),
+            codeunits("--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n" *
+                      "Content-Type: application/octet-stream\r\n\r\n"),
+            allbytes,
+            codeunits("\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"b.bin\"\r\n\r\n" *
+                      "second\r\n--B--\r\n")))
+        req = _mp_test_req(body)
+
+        names = String[]
+        values = Any[]
+        parsemultipart_each(req) do name, value
+            push!(names, name)
+            push!(values, value)
+        end
+        @test names == ["note", "file", "file"]
+        @test values[1] == "hello"
+        @test (values[2]::MultipartFile).filename == "a.bin"
+        @test (values[3]::MultipartFile).filename == "b.bin"
+
+        explicit_names = String[]
+        parsemultipart_each(req, (name, value) -> push!(explicit_names, name))
+        @test explicit_names == ["note", "file", "file"]
+
+        f = parsemultipart_file(req)
+        @test f isa MultipartFile
+        @test f.filename == "a.bin"
+        @test f.content_type == "application/octet-stream"
+        @test f.data isa SubArray
+        @test f.data == allbytes
+        @test parsemultipart_file(_mp_test_req(
+            "--B\r\nContent-Disposition: form-data; name=\"custom\"; filename=\"c.txt\"\r\n\r\nx\r\n--B--\r\n"),
+            "custom") isa MultipartFile
+        @test parsemultipart_file(req, "missing") === nothing
+        @test parsemultipart_file(req, "note") === nothing
+        @test parsemultipart_file(_mp_test_req(
+            "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\"\r\n\r\na\r\n--B--\r\n")) === nothing
+
+        called = Ref(0)
+        bad = "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n"
+        @test_throws BadRequestError parsemultipart_each(_mp_test_req(bad)) do name, value
+            called[] += 1
+        end
+        @test called[] == 0
+        @test_throws BadRequestError parsemultipart_file(_mp_test_req(
+            "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\ndata\r\n--B\r\n" *
+            "Malformed"))
+    end
 end
 
 @testset "request header combining (RFC 9110 §5.3)" begin

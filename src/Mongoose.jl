@@ -38,7 +38,7 @@ export App, AbstractServer, ServerConfig, Router, AbstractRouter, Request, Respo
     SSEWriter, emit, sse,
     json, parsejson, html, text, redirect,
     query, hasquery, parsequery, body, mediatype, ismediatype,
-    parsemultipart, parsemultipart_parts, MultipartFile,
+    parsemultipart, parsemultipart_parts, parsemultipart_each, parsemultipart_file, MultipartFile,
     validate, ValidationError
 
 # --- Core layer (transport-agnostic, no FFI) ---
@@ -137,6 +137,14 @@ end
             ["content-type" => "application/x-www-form-urlencoded"],
             "a=1&b=hello", nothing)
         parseform(form_req)
+        mp_req = Request(:post, "/", Dict{String,String}(),
+            ["content-type" => "multipart/form-data; boundary=B"],
+            "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\ndata\r\n--B--\r\n",
+            nothing)
+        parsemultipart(mp_req)
+        parsemultipart_parts(mp_req)
+        parsemultipart_each((name, value) -> nothing, mp_req)
+        parsemultipart_file(mp_req)
 
         # --- Remote address (field + handler read) ---
         raddr_req = Request(:get, "/who", Dict{String,String}(), Pair{String,String}[],
