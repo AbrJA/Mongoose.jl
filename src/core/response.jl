@@ -202,15 +202,28 @@ end
 
 """
     parsejson(req) → Any
+    parsejson(req, ::Type{T}; unknown_fields=:ignore) → T
 
 Parse the request body as JSON. Throws `BadRequestError` (400) on malformed
 JSON so the pipeline answers 400 instead of falling through to a 500. JSON
 objects use JSON.jl's default `JSON.Object` (`AbstractDict`); arrays are
 `Vector`.
+
+The typed overload decodes directly into `T` using JSON.jl v1 materialization
+(nested structs, defaults, optional fields); unknown keys are ignored unless
+`unknown_fields=:error`.
 """
 function parsejson(req::Request)
     return try
         decode(Json, req.body)
+    catch e
+        throw(BadRequestError("Invalid JSON body: $(sprint(showerror, e))"))
+    end
+end
+
+function parsejson(req::Request, ::Type{T}; unknown_fields::Symbol=:ignore) where {T}
+    return try
+        decode(Json, req.body, T; unknown_fields=unknown_fields)
     catch e
         throw(BadRequestError("Invalid JSON body: $(sprint(showerror, e))"))
     end

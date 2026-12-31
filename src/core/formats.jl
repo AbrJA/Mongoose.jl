@@ -88,14 +88,22 @@ encode(::Type{Json}, body::String) = body  # passthrough for pre-serialized JSON
 
 """
     decode(Format, body::String) → Any
+    decode(Json, body::String, ::Type{T}; unknown_fields=:ignore) → T
 
 Parse a request body from its wire representation.
 Extend for custom formats:
 ```julia
 Mongoose.decode(::Type{MyFormat}, body::String) = deserialize(body)
 ```
+
+The typed JSON overload decodes directly into `T` using JSON.jl v1
+materialization (nested structs, defaults, optional fields); unknown keys are
+ignored unless `unknown_fields=:error`.
 """
 decode(::Type{T}, body::String) where {T<:AbstractFormat} = error("decode not implemented for $T. Implement `Mongoose.decode(::Type{$T}, body::String)`.")
 # Use JSON.jl's default object type (JSON.Object, an AbstractDict) instead of
 # forcing Dict{String,Any}: ~30% less allocation and faster parsing.
 decode(::Type{Json}, body::String) = JSON.parse(body)
+function decode(::Type{Json}, body::String, ::Type{T}; unknown_fields::Symbol=:ignore) where {T}
+    return JSON.parse(body, T; unknown_fields=unknown_fields)
+end

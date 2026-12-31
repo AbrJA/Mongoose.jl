@@ -318,6 +318,28 @@ end
         req = Request(:post, "/", "/", Dict{String,String}(), Headers(), "{}")
         @test_throws ArgumentError json(req)
     end
+
+    @testset "parsejson(req, T) typed" begin
+        struct TypedJSONPayload
+            id::Int
+            name::String
+        end
+        req = Request(:post, "/", "/", Dict{String,String}(), Headers(),
+            """{"id":7,"name":"Ada"}""")
+        p = parsejson(req, TypedJSONPayload)
+        @test p isa TypedJSONPayload
+        @test p.id == 7
+        @test p.name == "Ada"
+
+        req_extra = Request(:post, "/", "/", Dict{String,String}(), Headers(),
+            """{"id":7,"name":"Ada","extra":1}""")
+        @test parsejson(req_extra, TypedJSONPayload).id == 7
+        @test_throws BadRequestError parsejson(req_extra, TypedJSONPayload; unknown_fields=:error)
+
+        req_bad = Request(:post, "/", "/", Dict{String,String}(), Headers(),
+            """{"id":"bad","name":"Ada"}""")
+        @test_throws BadRequestError parsejson(req_bad, TypedJSONPayload)
+    end
 end
 
 @testset "Multipart parsing" begin

@@ -137,6 +137,12 @@ end
             ["content-type" => "application/x-www-form-urlencoded"],
             "a=1&b=hello", nothing)
         parseform(form_req)
+        json_req = Request(:post, "/", Dict{String,String}(),
+            ["content-type" => "application/json"],
+            """{"name":"Ada"}""", nothing)
+        parsejson(json_req)
+        parsejson(json_req, NamedTuple{(:name,),Tuple{String}})
+        validate(json_req, NamedTuple{(:name,),Tuple{String}})
         mp_req = Request(:post, "/", Dict{String,String}(),
             ["content-type" => "multipart/form-data; boundary=B"],
             "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\ndata\r\n--B--\r\n",

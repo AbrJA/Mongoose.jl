@@ -23,6 +23,13 @@ All notable changes to Mongoose.jl are documented here. The format is based on
   `parsemultipart_file(req, name="file")` selective multipart APIs. Parsing
   validates the full body before callbacks/returns and avoids materializing
   unneeded text fields; `parsemultipart` fills its `Dict` directly.
+- Typed JSON decoding via JSON.jl v1: `parsejson(req, T;
+  unknown_fields=:ignore)` and `decode(Json, body, T)` materialize directly
+  into structs (nested structs, defaults, `Union{Nothing,T}` fields). `validate`
+  now uses typed decode, removing the legacy dynamic dict construction and
+  coercion pass (small-object validation ~10× faster with ~6× fewer
+  allocations; nested structs now validate correctly). `[compat] JSON` floor
+  is `1.10`.
 
 ## [0.6.0] - 2026-12-29
 

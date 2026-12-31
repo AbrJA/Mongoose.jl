@@ -51,8 +51,9 @@ end
 """
     validate(req, ::Type{T}; on_error=nothing) → T | Response
 
-Parse and validate the JSON request body into type T.
-T must be a struct with a keyword constructor or accept a Dict.
+Parse and validate the JSON request body into type `T` using JSON.jl v1 typed
+decoding. Supports nested structs, defaults, and optional fields; unknown JSON
+keys are ignored.
 
 Returns the parsed struct, or throws `ValidationError` if parsing fails. With
 `on_error`, a callback `(e::ValidationError) → Response` is called with the
@@ -92,87 +93,20 @@ validate(f::Function, req::Request, ::Type{T}) where {T} =
 function _validate_body(req::Request, ::Type{T})::T where {T}
     body_str = req.body
     isempty(body_str) && throw(ValidationError("Request body is empty"))
-
-    data = try
-        decode(Json, body_str)
-    catch e
-        throw(ValidationError("Invalid JSON: $(sprint(showerror, e))"))
-    end
-
-    data isa AbstractDict || throw(ValidationError("Expected JSON object, got $(typeof(data))"))
-
-    return _construct_from_dict(T, data)
-end
-
-"""
-    _construct_from_dict(T, data::AbstractDict) → T
-
-Attempt to construct type T from a parsed JSON object.
-Supports types with keyword constructors or positional constructors matching fieldnames.
-"""
-function _construct_from_dict(::Type{T}, data::AbstractDict)::T where {T}
-    fields = fieldnames(T)
-    types = fieldtypes(T)
-    args = Any[]
-
-    for (i, fname) in enumerate(fields)
-        key = String(fname)
-        ftype = types[i]
-
-        if !haskey(data, key)
-            # Optional fields (Union{Nothing,X}) get nothing when missing
-            if _is_optional_type(ftype)
-                push!(args, nothing)
-                continue
-            end
-            throw(ValidationError("Missing required field: '$key'", key))
-        end
-
-        raw = data[key]
-        actual_type = _is_optional_type(ftype) ? _unwrap_optional(ftype) : ftype
-        if raw === nothing && _is_optional_type(ftype)
-            push!(args, nothing)
-            continue
-        end
-
-        converted = try
-            _coerce_field(actual_type, raw)
-        catch e
-            e isa ValidationError && rethrow(e)
-            throw(ValidationError("Invalid value for '$key': expected $ftype, got $(typeof(raw))", key))
-        end
-        push!(args, converted)
-    end
-
     try
-        return T(args...)
+        return decode(Json, body_str, T)
     catch e
-        throw(ValidationError("Failed to construct $(nameof(T)): $(sprint(showerror, e))"))
+        msg = sprint(showerror, e)
+        if occursin("invalid JSON", msg)
+            throw(ValidationError("Invalid JSON: $msg"))
+        end
+        if occursin("has no default and is absent from the source", msg)
+            m = match(r"field `([^`]+)` has no default", msg)
+            if m !== nothing
+                field = String(m.captures[1])
+                throw(ValidationError("Missing required field: '$field'", field))
+            end
+        end
+        throw(ValidationError(msg))
     end
-end
-
-# Type coercion for common JSON → Julia conversions
-@inline _coerce_field(::Type{String}, v::AbstractString) = String(v)
-@inline _coerce_field(::Type{String}, v) = throw(ValidationError("expected String"))
-@inline _coerce_field(::Type{Int}, v::Integer) = Int(v)
-@inline _coerce_field(::Type{Int}, v::AbstractFloat) = isinteger(v) ? Int(v) : throw(ValidationError("expected Int"))
-@inline _coerce_field(::Type{Float64}, v::Number) = Float64(v)
-@inline _coerce_field(::Type{Bool}, v::Bool) = v
-@inline _coerce_field(::Type{T}, v::AbstractVector) where {T<:AbstractVector} = T(v)
-@inline _coerce_field(::Type{Vector{String}}, v::AbstractVector) = String[String(x) for x in v]
-@inline _coerce_field(::Type{Vector{Int}}, v::AbstractVector) = Int[Int(x) for x in v]
-@inline _coerce_field(::Type{T}, v) where {T} = v isa T ? v : convert(T, v)
-
-# Optional field support — handled in _construct_from_dict for Union{Nothing,T} fields
-function _is_optional_type(T::Type)::Bool
-    T isa Union && Nothing <: T
-end
-
-function _unwrap_optional(T::Type)::Type
-    T === Nothing && return Nothing
-    if T isa Union
-        T.a === Nothing && return T.b
-        T.b === Nothing && return T.a
-    end
-    return T
 end

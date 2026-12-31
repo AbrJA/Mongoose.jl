@@ -181,6 +181,7 @@ end
 ```julia
 body(req)                  # raw body
 parsejson(req)             # JSON object (AbstractDict) / array/...
+parsejson(req, T)          # typed JSON → T (nested structs, defaults)
 parseform(req)             # urlencoded body → Dict
 parsemultipart(req)        # multipart body → Dict/MultipartFile
 parsemultipart_parts(req)  # ordered parts Vector{Pair}, duplicates preserved
@@ -189,7 +190,7 @@ parsemultipart_file(req)   # first uploaded "file" (or nothing)
 parsecookies(req)          # Cookie header → Dict
 hasquery(req)              # whether query params exist (no parsing)
 parsequery(req)            # whole query Dict (query(req, k) for typed lookups)
-validate(req, CreateUser)  # parse + coerce + validate into a struct
+validate(req, CreateUser)  # typed JSON → struct; ValidationError on failure
 query(req, "page", 1)      # typed query param with default
 header(req, "authorization")
 mediatype(req)             # lowercase Content-Type media type (nothing if absent)

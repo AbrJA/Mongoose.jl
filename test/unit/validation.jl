@@ -74,6 +74,23 @@
         h = validate(req, IntHolder)
         @test h.value == 42
     end
+
+    @testset "validate nested structs and ignores unknown fields" begin
+        struct ValidationInner
+            id::Int
+            name::String
+        end
+        struct ValidationOuter
+            inner::ValidationInner
+            tags::Vector{String}
+        end
+        req = Request(:post, "/", "/", Dict{String,String}(), Headers(),
+            """{"inner":{"id":1,"name":"a","extra":true},"tags":["x","y"],"unknown":0}""")
+        out = validate(req, ValidationOuter)
+        @test out.inner.id == 1
+        @test out.inner.name == "a"
+        @test out.tags == ["x", "y"]
+    end
 end
 
 

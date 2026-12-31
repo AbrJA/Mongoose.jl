@@ -156,7 +156,7 @@ route!(router, :get, "/users/:id::Int", (req, id) ->
     json(Dict("id" => id, "name" => "User $id", "active" => true))
 )
 
-# Parse JSON request body with json()
+# Parse JSON request body with parsejson()
 route!(router, :post, "/users", req -> begin
     data = parsejson(req)  # JSON object (AbstractDict) / array
     json(Dict("created" => data["name"]); status=201)
@@ -169,8 +169,14 @@ struct CreateUser
     age::Int
 end
 
+# Typed JSON decode; malformed/mismatched bodies throw BadRequestError (400)
+route!(router, :post, "/users/parsed", req -> begin
+    user = parsejson(req, CreateUser)
+    json(Dict("name" => user.name); status=201)
+end)
+
 route!(router, :post, "/users/typed", req -> begin
-    user = validate(req, CreateUser)  # parses + validates; throws ValidationError
+    user = validate(req, CreateUser)  # typed decode; throws ValidationError (422)
     json(Dict("name" => user.name, "email" => user.email))
 end)
 
