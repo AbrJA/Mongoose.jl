@@ -290,6 +290,201 @@ function _has_token(value::AbstractString, token::String)::Bool
     return false
 end
 
+# --- Media type parsing (RFC 9110 §8.3.1) ---
+
+@inline _is_ows(b::UInt8)::Bool = b == UInt8(' ') || b == UInt8('\t')
+
+function _lower_ascii_string(bytes::AbstractVector{UInt8}, lo::Int, hi::Int)::String
+    hi < lo && return ""
+    out = Vector{UInt8}(undef, hi - lo + 1)
+    @inbounds for k in eachindex(out)
+        b = bytes[lo + k - 1]
+        out[k] = to_lower(b)
+    end
+    return String(out)
+end
+
+@inline function _media_type_bounds(ct::AbstractString)
+    bytes = codeunits(ct)
+    n = length(bytes)
+    i = 1
+    @inbounds while i <= n && _is_ows(bytes[i])
+        i += 1
+    end
+    j = i
+    @inbounds while j <= n && bytes[j] != UInt8(';')
+        j += 1
+    end
+    k = j - 1
+    @inbounds while k >= i && _is_ows(bytes[k])
+        k -= 1
+    end
+    return bytes, i, k
+end
+
+"""
+    mediatype(value) → String
+
+Return the lowercase media type before any parameters, trimming optional
+whitespace around the header value. For a `Request`, returns `nothing` when the
+`Content-Type` header is absent. Does not validate the value.
+"""
+function mediatype(ct::AbstractString)::String
+    bytes, lo, hi = _media_type_bounds(ct)
+    hi < lo && return ""
+    return _lower_ascii_string(bytes, lo, hi)
+end
+
+@inline function _media_span_eq(bytes::AbstractVector{UInt8}, lo::Int, hi::Int,
+                                expected::AbstractString)::Bool
+    hi >= lo || return false
+    n = hi - lo + 1
+    n == ncodeunits(expected) || return false
+    @inbounds for k in 1:n
+        to_lower(bytes[lo + k - 1]) == to_lower(codeunit(expected, k)) || return false
+    end
+    return true
+end
+
+"""
+    ismediatype(value, expected) → Bool
+
+Case-insensitively compare the media type of a `Content-Type` header value (or
+a `Request`'s header) with `expected`, ignoring parameters and surrounding
+whitespace. Allocation-free.
+"""
+@inline function ismediatype(ct::AbstractString, expected::AbstractString)::Bool
+    bytes, lo, hi = _media_type_bounds(ct)
+    return _media_span_eq(bytes, lo, hi, expected)
+end
+
+function _read_param_value(bytes::AbstractVector{UInt8}, i::Int, hi::Int)::Tuple{Vector{UInt8},Int}
+    i > hi && throw(BadRequestError("Missing parameter value"))
+    val = UInt8[]
+    if bytes[i] == UInt8('"')
+        i += 1
+        closed = false
+        @inbounds while i <= hi
+            b = bytes[i]
+            if b == UInt8('"')
+                closed = true
+                i += 1
+                break
+            elseif b == UInt8('\\')
+                i += 1
+                i > hi && throw(BadRequestError("Unterminated quoted parameter"))
+                b2 = bytes[i]
+                (b2 == 0x0d || b2 == 0x0a) &&
+                    throw(BadRequestError("Invalid quoted parameter"))
+                push!(val, b2)
+                i += 1
+            else
+                (b == 0x0d || b == 0x0a) &&
+                    throw(BadRequestError("Invalid quoted parameter"))
+                push!(val, b)
+                i += 1
+            end
+        end
+        closed || throw(BadRequestError("Unterminated quoted parameter"))
+    else
+        vstart = i
+        @inbounds while i <= hi && bytes[i] != UInt8(';') && !_is_ows(bytes[i])
+            b = bytes[i]
+            (b < 0x21 || b == 0x7f || b == UInt8('"') || b == UInt8('\\')) &&
+                throw(BadRequestError("Malformed parameter value"))
+            push!(val, b)
+            i += 1
+        end
+        i == vstart && throw(BadRequestError("Missing parameter value"))
+    end
+    return val, i
+end
+
+function _skip_param_value(bytes::AbstractVector{UInt8}, i::Int, hi::Int)::Int
+    i > hi && throw(BadRequestError("Missing parameter value"))
+    if bytes[i] == UInt8('"')
+        i += 1
+        closed = false
+        @inbounds while i <= hi
+            b = bytes[i]
+            if b == UInt8('"')
+                closed = true
+                i += 1
+                break
+            elseif b == UInt8('\\')
+                i += 1
+                i > hi && throw(BadRequestError("Unterminated quoted parameter"))
+                b2 = bytes[i]
+                (b2 == 0x0d || b2 == 0x0a) &&
+                    throw(BadRequestError("Invalid quoted parameter"))
+                i += 1
+            else
+                (b == 0x0d || b == 0x0a) &&
+                    throw(BadRequestError("Invalid quoted parameter"))
+                i += 1
+            end
+        end
+        closed || throw(BadRequestError("Unterminated quoted parameter"))
+    else
+        vstart = i
+        @inbounds while i <= hi && bytes[i] != UInt8(';') && !_is_ows(bytes[i])
+            b = bytes[i]
+            (b < 0x21 || b == 0x7f || b == UInt8('"') || b == UInt8('\\')) &&
+                throw(BadRequestError("Malformed parameter value"))
+            i += 1
+        end
+        i == vstart && throw(BadRequestError("Missing parameter value"))
+    end
+    return i
+end
+
+function _find_media_type_param(ct::AbstractString, wanted::AbstractString)::Tuple{Bool,String}
+    bytes = codeunits(ct)
+    n = length(bytes)
+    i = 1
+    @inbounds while i <= n && bytes[i] != UInt8(';')
+        i += 1
+    end
+    found = false
+    found_val = ""
+    while i <= n
+        i += 1
+        @inbounds while i <= n && _is_ows(bytes[i])
+            i += 1
+        end
+        i > n && break
+        pstart = i
+        @inbounds while i <= n && _is_tchar(bytes[i])
+            i += 1
+        end
+        i == pstart && throw(BadRequestError("Malformed Content-Type parameter"))
+        matches = _media_span_eq(bytes, pstart, i - 1, wanted)
+        @inbounds while i <= n && _is_ows(bytes[i])
+            i += 1
+        end
+        (i <= n && bytes[i] == UInt8('=')) ||
+            throw(BadRequestError("Malformed Content-Type parameter"))
+        i += 1
+        @inbounds while i <= n && _is_ows(bytes[i])
+            i += 1
+        end
+        if matches
+            val, i = _read_param_value(bytes, i, n)
+            found = true
+            found_val = String(val)
+        else
+            i = _skip_param_value(bytes, i, n)
+        end
+        @inbounds while i <= n && _is_ows(bytes[i])
+            i += 1
+        end
+        (i > n || bytes[i] == UInt8(';')) ||
+            throw(BadRequestError("Malformed Content-Type parameter"))
+    end
+    return found, found_val
+end
+
+
 """
     sanitize_header_value(s) → String
 

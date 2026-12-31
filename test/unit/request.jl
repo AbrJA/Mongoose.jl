@@ -239,11 +239,47 @@ end
     @test !hasquery(r4)
 end
 
+@testset "Media type helpers" begin
+    @test mediatype("application/json") == "application/json"
+    @test mediatype("  Application/JSON ; charset=utf-8") == "application/json"
+    @test mediatype("multipart/form-data; boundary=\"a;b\"") == "multipart/form-data"
+    @test mediatype("") == ""
+    @test mediatype("; charset=utf-8") == ""
+    @test ismediatype("application/json; charset=utf-8", "application/json")
+    @test ismediatype("APPLICATION/JSON", "application/json")
+    @test ismediatype("  application/json  ", "APPLICATION/JSON")
+    @test ismediatype("multipart/form-data; boundary=\"a;b\"", "multipart/form-data")
+    @test !ismediatype("application/jsonx", "application/json")
+    @test !ismediatype("", "application/json")
+
+    req = Request(:post, "/", "/", Dict{String,String}(), Headers(), "")
+    @test mediatype(req) === nothing
+    @test !ismediatype(req, "application/json")
+    json_req = Request(:post, "/", "/", Dict{String,String}(),
+        Headers(["Content-Type" => "Application/JSON; charset=utf-8"]), "{}")
+    @test mediatype(json_req) == "application/json"
+    @test ismediatype(json_req, "application/json")
+    @test ismediatype(json_req, "APPLICATION/JSON")
+    @test !ismediatype(json_req, "text/plain")
+end
+
 @testset "Body parsing helpers" begin
     @testset "body(req) returns raw body" begin
         req = Request(:post, "/data", "/data",
             Dict{String,String}(), Headers(), "raw body content")
         @test body(req) == "raw body content"
+    end
+
+    @testset "parseform() media type" begin
+        headers = ["content-type" => "Application/X-WWW-Form-Urlencoded; charset=UTF-8"]
+        req = Request(:post, "/data", "/data", Dict{String,String}(), headers, "a=1&b=2")
+        @test parseform(req) == Dict("a" => "1", "b" => "2")
+        req_ows = Request(:post, "/data", "/data", Dict{String,String}(),
+            ["content-type" => "  application/x-www-form-urlencoded"], "a=1")
+        @test parseform(req_ows) == Dict("a" => "1")
+        req_bad = Request(:post, "/data", "/data", Dict{String,String}(),
+            ["content-type" => "application/x-www-form-urlencodedx"], "a=1")
+        @test_throws UnsupportedMediaTypeError parseform(req_bad)
     end
 end
 
@@ -447,6 +483,10 @@ _mp_test_req(body::String, ct::String="multipart/form-data; boundary=B") =
             parts = parsemultipart_parts(_mp_test_req(body, ct))
             @test parts == ["a" => "1"]
         end
+        # media type and parameter names are case-insensitive
+        body_ci = "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--B--\r\n"
+        @test parsemultipart_parts(_mp_test_req(body_ci,
+            "Multipart/Form-Data; charset=utf-8; BOUNDARY=B")) == ["a" => "1"]
         # preamble before first delimiter and epilogue after close are ignored
         body = "preamble\r\n--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--B--\r\nepilogue"
         @test parsemultipart_parts(_mp_test_req(body)) == ["a" => "v"]

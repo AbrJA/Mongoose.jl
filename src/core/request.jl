@@ -298,7 +298,7 @@ Parse an `application/x-www-form-urlencoded` request body.
 """
 function parseform(req::Request)::Dict{String,String}
     ct = get(req.headers, "content-type", "")
-    startswith(ct, "application/x-www-form-urlencoded") ||
+    ismediatype(ct, "application/x-www-form-urlencoded") ||
         throw(UnsupportedMediaTypeError("parseform() requires Content-Type: application/x-www-form-urlencoded, got \"$ct\""))
     return parsequery(req.body)
 end
@@ -309,6 +309,18 @@ end
 Look up a request header by name (case-insensitive).
 """
 @inline header(req::Request, name::AbstractString) = get(req.headers, name, nothing)
+
+@inline function mediatype(req::Request)::Union{String,Nothing}
+    ct = get(req.headers, "content-type", nothing)
+    ct === nothing && return nothing
+    return mediatype(ct)
+end
+
+@inline function ismediatype(req::Request, expected::AbstractString)::Bool
+    ct = get(req.headers, "content-type", nothing)
+    ct === nothing && return false
+    return ismediatype(ct, expected)
+end
 
 # ── Query parameter helpers ──────────────────────────────────────────────────
 

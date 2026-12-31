@@ -37,7 +37,8 @@ export App, AbstractServer, ServerConfig, Router, AbstractRouter, Request, Respo
     RequestContext, process,
     SSEWriter, emit, sse,
     json, parsejson, html, text, redirect,
-    query, hasquery, parsequery, body, parsemultipart, parsemultipart_parts, MultipartFile,
+    query, hasquery, parsequery, body, mediatype, ismediatype,
+    parsemultipart, parsemultipart_parts, MultipartFile,
     validate, ValidationError
 
 # --- Core layer (transport-agnostic, no FFI) ---
@@ -130,6 +131,8 @@ end
         header(req, "content-type")
         hasquery(req)
         query(req, "missing", "default")
+        mediatype(req)
+        ismediatype(req, "application/json")
         form_req = Request(:post, "/", Dict{String,String}(),
             ["content-type" => "application/x-www-form-urlencoded"],
             "a=1&b=hello", nothing)

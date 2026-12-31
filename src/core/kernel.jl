@@ -53,6 +53,7 @@ include("compress.jl")
 include("etag.jl")
 
 export AbstractRequest, Request, Headers, asheaders, mergeheaders, context, parseform, header, query, hasquery, body,
+    mediatype, ismediatype,
     parsemultipart, parsemultipart_parts, MultipartFile,
     Response, StreamResponse, Cookie, setcookie, parsecookies, json, parsejson, html, text, redirect,
     Plain, Html, Css, Js, Json, Xml, Binary, mime, contenttypepair, encode, decode,

@@ -105,6 +105,8 @@ setcookie
 query
 hasquery
 body
+mediatype
+ismediatype
 parsejson
 parseform
 parsemultipart
