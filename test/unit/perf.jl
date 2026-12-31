@@ -145,6 +145,23 @@ end
     @test @inferred(Mongoose.parse_method(Mongoose.MgStr(pointer("GET"), 3))) === :get
     @test @allocated(Mongoose.parse_method(Mongoose.MgStr(pointer("GET"), 3))) <= 16
     @test @inferred(Mongoose.Kernel.parsequery("a=1")) isa Dict{String,String}
+    noq = Request(:get, "/q", "/q", nothing, "", Headers(), "")
+    @test @inferred(Mongoose.hasquery(noq)) === false
+    @test @inferred(Mongoose.query(noq, "x", 1)) === 1
+    Mongoose.query(noq, "x", 1)
+    @test @allocated(Mongoose.query(noq, "x", 1)) == 0
+    @test @allocated(Mongoose.hasquery(noq)) == 0
+    ct = "application/json; charset=utf-8"
+    @test @inferred(Mongoose.ismediatype(ct, "application/json")) === true
+    Mongoose.ismediatype(ct, "application/json")
+    @test @allocated(Mongoose.ismediatype(ct, "application/json")) == 0
+    mt_req = Request(:post, "/", "/", Dict{String,String}(),
+        Headers(["content-type" => ct]), "")
+    @test @inferred(Mongoose.mediatype(ct)) == "application/json"
+    @test Mongoose.mediatype(mt_req) == "application/json"
+    @test @inferred(Mongoose.ismediatype(mt_req, "application/json")) === true
+    Mongoose.ismediatype(mt_req, "application/json")
+    @test @allocated(Mongoose.ismediatype(mt_req, "application/json")) == 0
     @test @inferred(Mongoose.statusreason(200)) isa String
     @test @inferred(Mongoose.Kernel.stripquery("/a?b=1")) isa SubString{String}
     @test @inferred(Mongoose.formatheaders(Headers(["A" => "1"]))) isa String

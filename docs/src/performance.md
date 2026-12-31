@@ -63,14 +63,23 @@ start!(app; port=8080)        # binds, then freezes/compiles the route table
   per-request timeouts, and thread-safe reply delivery. Use async when handlers
   do I/O or CPU work. Replies wake the poll loop via `mg_wakeup` (coalesced per
   batch) and are flushed immediately; request deadlines are poll-loop timers.
-  Run `julia -t N` and leave headroom for the poll loop: a good CPU-bound
-  starting point is `App(max(1, Threads.nthreads() - 1))`, tuned with the
-  executor queue/inflight gauges. For a runtime-chosen executor, inject it
-  explicitly (`App(executor=AsyncExecutor(n))`) so the App type stays concrete.
   The worker pool uses bounded lock-free ring queues (true non-blocking
   `submit!`/`_offer_reply!`), typed job/reply structs (no per-request
   closure/world-age lookup), and padded per-worker inflight counters.
   `dev_world=true` opts into `Base.invokelatest` for Revise/hot-reload work.
+  For a runtime-chosen executor, inject it explicitly
+  (`App(executor=AsyncExecutor(n))`) so the App type stays concrete.
+- **Sizing workers (`N` vs `N-1`).** `julia -t N` exposes `N` Julia threads;
+  `start!` runs the Mongoose poll loop on its caller's thread while
+  `AsyncExecutor` workers run as tasks on the same pool. For CPU-bound
+  handlers leave one thread for the poll loop: start with
+  `App(max(1, Threads.nthreads() - 1))`. With `App(N)` the loop competes with
+  workers and tail latency/throughput can drop. For mostly waiting I/O,
+  workers yield while blocked, so `App(N)` (or modest oversubscription within
+  memory limits) can keep more requests in flight. Measure both on the target
+  CPU allocation and use the executor gauges to spot queueing/backpressure.
+  Avoid pinning an already-running Julia process with `taskset`; configure the
+  CPU set before launch (container/cpuset) and set `julia -t` to match.
 - **Scoped middleware is cheap.** `route!(...; middleware=(a, b))`,
   `group(...)`, and `use(...; paths=["/api"])` all run through the tuple
   pipeline; route-scoped middleware adds no allocation over an unscoped route.

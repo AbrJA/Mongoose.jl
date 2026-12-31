@@ -10,7 +10,26 @@ All notable changes to Mongoose.jl are documented here. The format is based on
 > gates: main suite, wire-level acceptance suite, Aqua + JET baseline, and a
 > green docs build.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-31
+
+### Added
+- `hasquery(req)` predicate; `query`/`parsequery` skip query parsing when the
+  request has no query string, and boolean query parsing is allocation-free.
+- `mediatype(req|value)` and `ismediatype(req|value, expected)`: case-insensitive,
+  OWS-tolerant, allocation-free Content-Type media type helpers. `parseform`
+  now matches the exact media type (also accepting parameters/OWS) instead of
+  prefix matching.
+- `parsemultipart_each(f, req)` (do-block supported) and
+  `parsemultipart_file(req, name="file")` selective multipart APIs. Parsing
+  validates the full body before callbacks/returns and avoids materializing
+  unneeded text fields; `parsemultipart` fills its `Dict` directly.
+- Typed JSON decoding via JSON.jl v1: `parsejson(req, T;
+  unknown_fields=:ignore)` and `decode(Json, body, T)` materialize directly
+  into structs (nested structs, defaults, `Union{Nothing,T}` fields). `validate`
+  now uses typed decode, removing the legacy dynamic dict construction and
+  coercion pass (small-object validation ~10× faster with ~6× fewer
+  allocations; nested structs now validate correctly). `[compat] JSON` floor
+  is `1.10`.
 
 ## [0.6.0] - 2026-12-29
 

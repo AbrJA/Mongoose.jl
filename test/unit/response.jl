@@ -262,6 +262,12 @@ end
         result = Mongoose.encode(Json, Dict("x" => 1))
         @test contains(result, "\"x\"") && contains(result, "1")
     end
+
+    @testset "decode for Json typed" begin
+        @test Mongoose.decode(Json, """{"x":1}""", Dict{String,Int}) == Dict("x" => 1)
+        @test Mongoose.decode(Json, """{"x":1}""",
+            NamedTuple{(:x,),Tuple{Int}}) == (x = 1,)
+    end
 end
 
 @testset "Message type" begin

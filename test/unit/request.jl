@@ -212,20 +212,55 @@ end
 @testset "lazy query parsing" begin
     # Pre-parsed (tests/FakeTransport): returned as-is.
     r1 = Request(:get, "/q?a=1", Dict("a" => "1"), Pair{String,String}[], "")
+    @test hasquery(r1)
     @test parsequery(r1) === r1.query
 
     # Transport-shaped: raw query string, parsed on first access and memoized.
     r2 = Request(:get, "/q?a=1&b=2", "/q", nothing, "a=1&b=2", Headers(), "")
     @test r2.query === nothing
+    @test hasquery(r2)
     @test parsequery(r2) == Dict("a" => "1", "b" => "2")
     @test parsequery(r2) === r2.query
     @test query(r2, "a") == "1"
     @test query(r2, "page", 2) == 2
 
-    # No query: empty dict, no error.
+    # No query: no parsing/allocation in query helpers; empty dict if parsed.
     r3 = Request(:get, "/q", "/q", nothing, "", Headers(), "")
-    @test isempty(parsequery(r3))
+    @test !hasquery(r3)
+    @test query(r3, "missing") === nothing
     @test query(r3, "missing", "none") == "none"
+    @test query(r3, "missing", 0) == 0
+    @test query(r3, "missing", false) === false
+    @test r3.query === nothing
+    @test isempty(parsequery(r3))
+
+    # Empty pre-parsed query is still "no query".
+    r4 = Request(:get, "/q", Dict{String,String}(), Pair{String,String}[], "")
+    @test !hasquery(r4)
+end
+
+@testset "Media type helpers" begin
+    @test mediatype("application/json") == "application/json"
+    @test mediatype("  Application/JSON ; charset=utf-8") == "application/json"
+    @test mediatype("multipart/form-data; boundary=\"a;b\"") == "multipart/form-data"
+    @test mediatype("") == ""
+    @test mediatype("; charset=utf-8") == ""
+    @test ismediatype("application/json; charset=utf-8", "application/json")
+    @test ismediatype("APPLICATION/JSON", "application/json")
+    @test ismediatype("  application/json  ", "APPLICATION/JSON")
+    @test ismediatype("multipart/form-data; boundary=\"a;b\"", "multipart/form-data")
+    @test !ismediatype("application/jsonx", "application/json")
+    @test !ismediatype("", "application/json")
+
+    req = Request(:post, "/", "/", Dict{String,String}(), Headers(), "")
+    @test mediatype(req) === nothing
+    @test !ismediatype(req, "application/json")
+    json_req = Request(:post, "/", "/", Dict{String,String}(),
+        Headers(["Content-Type" => "Application/JSON; charset=utf-8"]), "{}")
+    @test mediatype(json_req) == "application/json"
+    @test ismediatype(json_req, "application/json")
+    @test ismediatype(json_req, "APPLICATION/JSON")
+    @test !ismediatype(json_req, "text/plain")
 end
 
 @testset "Body parsing helpers" begin
@@ -233,6 +268,18 @@ end
         req = Request(:post, "/data", "/data",
             Dict{String,String}(), Headers(), "raw body content")
         @test body(req) == "raw body content"
+    end
+
+    @testset "parseform() media type" begin
+        headers = ["content-type" => "Application/X-WWW-Form-Urlencoded; charset=UTF-8"]
+        req = Request(:post, "/data", "/data", Dict{String,String}(), headers, "a=1&b=2")
+        @test parseform(req) == Dict("a" => "1", "b" => "2")
+        req_ows = Request(:post, "/data", "/data", Dict{String,String}(),
+            ["content-type" => "  application/x-www-form-urlencoded"], "a=1")
+        @test parseform(req_ows) == Dict("a" => "1")
+        req_bad = Request(:post, "/data", "/data", Dict{String,String}(),
+            ["content-type" => "application/x-www-form-urlencodedx"], "a=1")
+        @test_throws UnsupportedMediaTypeError parseform(req_bad)
     end
 end
 
@@ -270,6 +317,28 @@ end
     @testset "json(req) fails loudly (moved to parsejson)" begin
         req = Request(:post, "/", "/", Dict{String,String}(), Headers(), "{}")
         @test_throws ArgumentError json(req)
+    end
+
+    @testset "parsejson(req, T) typed" begin
+        struct TypedJSONPayload
+            id::Int
+            name::String
+        end
+        req = Request(:post, "/", "/", Dict{String,String}(), Headers(),
+            """{"id":7,"name":"Ada"}""")
+        p = parsejson(req, TypedJSONPayload)
+        @test p isa TypedJSONPayload
+        @test p.id == 7
+        @test p.name == "Ada"
+
+        req_extra = Request(:post, "/", "/", Dict{String,String}(), Headers(),
+            """{"id":7,"name":"Ada","extra":1}""")
+        @test parsejson(req_extra, TypedJSONPayload).id == 7
+        @test_throws BadRequestError parsejson(req_extra, TypedJSONPayload; unknown_fields=:error)
+
+        req_bad = Request(:post, "/", "/", Dict{String,String}(), Headers(),
+            """{"id":"bad","name":"Ada"}""")
+        @test_throws BadRequestError parsejson(req_bad, TypedJSONPayload)
     end
 end
 
@@ -436,6 +505,10 @@ _mp_test_req(body::String, ct::String="multipart/form-data; boundary=B") =
             parts = parsemultipart_parts(_mp_test_req(body, ct))
             @test parts == ["a" => "1"]
         end
+        # media type and parameter names are case-insensitive
+        body_ci = "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--B--\r\n"
+        @test parsemultipart_parts(_mp_test_req(body_ci,
+            "Multipart/Form-Data; charset=utf-8; BOUNDARY=B")) == ["a" => "1"]
         # preamble before first delimiter and epilogue after close are ignored
         body = "preamble\r\n--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--B--\r\nepilogue"
         @test parsemultipart_parts(_mp_test_req(body)) == ["a" => "v"]
@@ -506,6 +579,57 @@ _mp_test_req(body::String, ct::String="multipart/form-data; boundary=B") =
         @test Mongoose.Kernel._extract_boundary("multipart/form-data; boundary=\"BOUND\"") == "BOUND"
         @test Mongoose.Kernel._extract_boundary("multipart/form-data; boundary=B") == "B"
         @test Mongoose.Kernel._extract_boundary("not a content type") == ""
+    end
+
+    @testset "parsemultipart_each and parsemultipart_file" begin
+        allbytes = UInt8[1, 2, 3, 4]
+        body = String(vcat(
+            codeunits("--B\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n"),
+            codeunits("--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n" *
+                      "Content-Type: application/octet-stream\r\n\r\n"),
+            allbytes,
+            codeunits("\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"b.bin\"\r\n\r\n" *
+                      "second\r\n--B--\r\n")))
+        req = _mp_test_req(body)
+
+        names = String[]
+        values = Any[]
+        parsemultipart_each(req) do name, value
+            push!(names, name)
+            push!(values, value)
+        end
+        @test names == ["note", "file", "file"]
+        @test values[1] == "hello"
+        @test (values[2]::MultipartFile).filename == "a.bin"
+        @test (values[3]::MultipartFile).filename == "b.bin"
+
+        explicit_names = String[]
+        parsemultipart_each(req, (name, value) -> push!(explicit_names, name))
+        @test explicit_names == ["note", "file", "file"]
+
+        f = parsemultipart_file(req)
+        @test f isa MultipartFile
+        @test f.filename == "a.bin"
+        @test f.content_type == "application/octet-stream"
+        @test f.data isa SubArray
+        @test f.data == allbytes
+        @test parsemultipart_file(_mp_test_req(
+            "--B\r\nContent-Disposition: form-data; name=\"custom\"; filename=\"c.txt\"\r\n\r\nx\r\n--B--\r\n"),
+            "custom") isa MultipartFile
+        @test parsemultipart_file(req, "missing") === nothing
+        @test parsemultipart_file(req, "note") === nothing
+        @test parsemultipart_file(_mp_test_req(
+            "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\"\r\n\r\na\r\n--B--\r\n")) === nothing
+
+        called = Ref(0)
+        bad = "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n"
+        @test_throws BadRequestError parsemultipart_each(_mp_test_req(bad)) do name, value
+            called[] += 1
+        end
+        @test called[] == 0
+        @test_throws BadRequestError parsemultipart_file(_mp_test_req(
+            "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\ndata\r\n--B\r\n" *
+            "Malformed"))
     end
 end
 

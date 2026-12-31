@@ -43,9 +43,10 @@ end
 ```
 """
 function parsemultipart(req::Request)::Dict{String,Union{String,MultipartFile}}
+    data, boundary = _multipart_request(req)
     result = Dict{String,Union{String,MultipartFile}}()
-    for (name, value) in parsemultipart_parts(req)
-        result[name] = value
+    for part in _scan_multipart(data, boundary)
+        result[part.name] = _multipart_value(data, part)
     end
     return result
 end
@@ -77,148 +78,79 @@ end
 ```
 """
 function parsemultipart_parts(req::Request)::Vector{Pair{String,Union{String,MultipartFile}}}
-    ct = get(req.headers, "content-type", "")
-    _media_type_of(ct) == "multipart/form-data" ||
-        throw(UnsupportedMediaTypeError("parsemultipart() requires Content-Type: multipart/form-data, got \"$ct\""))
-    _, params = _parse_media_type_header(ct)
-    boundary = ""
-    has_boundary = false
-    for (k, v) in params
-        if k == "boundary"
-            has_boundary = true
-            boundary = v
+    data, boundary = _multipart_request(req)
+    scanned = _scan_multipart(data, boundary)
+    parts = Pair{String,Union{String,MultipartFile}}[]
+    sizehint!(parts, length(scanned))
+    for part in scanned
+        push!(parts, Pair{String,Union{String,MultipartFile}}(part.name,
+            _multipart_value(data, part)))
+    end
+    return parts
+end
+
+"""
+    parsemultipart_each(f, req)
+
+Parse a `multipart/form-data` request and call `f(name, value)` for each part in
+order, where `value` is a `String` or [`MultipartFile`](@ref). The whole body is
+validated before the first callback runs, so malformed requests throw without
+partial callbacks. Unselected file inputs (`filename=""`) are omitted.
+
+Supports do-block syntax:
+```julia
+parsemultipart_each(req) do name, value
+    # ...
+end
+```
+"""
+function parsemultipart_each(f::F, req::Request) where {F}
+    data, boundary = _multipart_request(req)
+    scanned = _scan_multipart(data, boundary)
+    for part in scanned
+        f(part.name, _multipart_value(data, part))
+    end
+    return nothing
+end
+
+parsemultipart_each(req::Request, f::Function) = parsemultipart_each(f, req)
+
+"""
+    parsemultipart_file(req, name="file") → Union{MultipartFile, Nothing}
+
+Return the first uploaded file whose form field name equals `name`, or `nothing`
+when the request has no matching file. Text fields and other file names are
+ignored; the view in `MultipartFile.data` points into the request body. The
+whole multipart body is validated before returning, and unselected file inputs
+(`filename=""`) are omitted.
+"""
+function parsemultipart_file(req::Request, name::AbstractString="file")::Union{Nothing,MultipartFile}
+    data, boundary = _multipart_request(req)
+    for part in _scan_multipart(data, boundary)
+        if part.has_filename && part.name == name
+            return MultipartFile(part.name, part.filename, part.content_type,
+                view(data, part.body_start:part.body_end))
         end
     end
+    return nothing
+end
+
+function _multipart_request(req::Request)
+    ct = get(req.headers, "content-type", "")
+    ismediatype(ct, "multipart/form-data") ||
+        throw(UnsupportedMediaTypeError("parsemultipart() requires Content-Type: multipart/form-data, got \"$ct\""))
+    has_boundary, boundary = _find_media_type_param(ct, "boundary")
     (has_boundary && _valid_multipart_boundary(boundary)) ||
         throw(BadRequestError("Missing or invalid multipart boundary in Content-Type header"))
-    return _parse_multipart_parts(codeunits(req.body), boundary)
+    return codeunits(req.body), boundary
 end
 
-# --- Content-Type / Content-Disposition parameter parsing (byte-level) ---
+# --- Content-Disposition parameter parsing (byte-level) ---
 
-@inline _is_multipart_ows(b::UInt8)::Bool =
-    b == UInt8(' ') || b == UInt8('\t')
-
-function _lower_ascii_string(bytes::AbstractVector{UInt8}, lo::Int, hi::Int)::String
-    hi < lo && return ""
-    out = Vector{UInt8}(undef, hi - lo + 1)
-    @inbounds for k in eachindex(out)
-        b = bytes[lo + k - 1]
-        out[k] = (UInt8('A') <= b <= UInt8('Z')) ? b + 0x20 : b
-    end
-    return String(out)
-end
-
-# Media type (lowercase, OWS-trimmed) before the first ';'. Never throws.
-function _media_type_of(ct::AbstractString)::String
-    bytes = codeunits(ct)
-    n = length(bytes)
-    i = 1
-    @inbounds while i <= n && _is_multipart_ows(bytes[i])
-        i += 1
-    end
-    j = i
-    @inbounds while j <= n && bytes[j] != UInt8(';')
-        j += 1
-    end
-    k = j - 1
-    @inbounds while k >= i && _is_multipart_ows(bytes[k])
-        k -= 1
-    end
-    k < i && return ""
-    return _lower_ascii_string(bytes, i, k)
-end
-
-function _read_param_value(bytes::AbstractVector{UInt8}, i::Int, hi::Int)::Tuple{Vector{UInt8},Int}
-    i > hi && throw(BadRequestError("Missing parameter value"))
-    val = UInt8[]
-    if bytes[i] == UInt8('"')
-        i += 1
-        closed = false
-        while i <= hi
-            b = bytes[i]
-            if b == UInt8('"')
-                closed = true
-                i += 1
-                break
-            elseif b == UInt8('\\')
-                i += 1
-                i > hi && throw(BadRequestError("Unterminated quoted parameter"))
-                b2 = bytes[i]
-                (b2 == 0x0d || b2 == 0x0a) &&
-                    throw(BadRequestError("Invalid quoted parameter"))
-                push!(val, b2)
-                i += 1
-            else
-                (b == 0x0d || b == 0x0a) &&
-                    throw(BadRequestError("Invalid quoted parameter"))
-                push!(val, b)
-                i += 1
-            end
-        end
-        closed || throw(BadRequestError("Unterminated quoted parameter"))
-    else
-        vstart = i
-        while i <= hi && bytes[i] != UInt8(';') && !_is_multipart_ows(bytes[i])
-            b = bytes[i]
-            (b < 0x21 || b == 0x7f || b == UInt8('"') || b == UInt8('\\')) &&
-                throw(BadRequestError("Malformed parameter value"))
-            push!(val, b)
-            i += 1
-        end
-        i == vstart && throw(BadRequestError("Missing parameter value"))
-    end
-    return val, i
-end
-
-function _parse_media_type_header(ct::AbstractString)::Tuple{String,Vector{Pair{String,String}}}
-    media = _media_type_of(ct)
-    bytes = codeunits(ct)
-    n = length(bytes)
-    i = 1
-    while i <= n && bytes[i] != UInt8(';')
-        i += 1
-    end
-    params = Pair{String,String}[]
-    while i <= n
-        i += 1  # consume ';'
-        while i <= n && _is_multipart_ows(bytes[i])
-            i += 1
-        end
-        i > n && break
-        pstart = i
-        while i <= n && _is_tchar(bytes[i])
-            i += 1
-        end
-        i == pstart && throw(BadRequestError("Malformed Content-Type parameter"))
-        pname = _lower_ascii_string(bytes, pstart, i - 1)
-        while i <= n && _is_multipart_ows(bytes[i])
-            i += 1
-        end
-        (i <= n && bytes[i] == UInt8('=')) ||
-            throw(BadRequestError("Malformed Content-Type parameter"))
-        i += 1
-        while i <= n && _is_multipart_ows(bytes[i])
-            i += 1
-        end
-        val, i = _read_param_value(bytes, i, n)
-        while i <= n && _is_multipart_ows(bytes[i])
-            i += 1
-        end
-        (i > n || bytes[i] == UInt8(';')) ||
-            throw(BadRequestError("Malformed Content-Type parameter"))
-        push!(params, pname => String(val))
-    end
-    return media, params
-end
-
-# Compatibility/internal helper used by the robustness fuzz test: never throws.
 function _extract_boundary(ct::String)::String
     try
-        _, params = _parse_media_type_header(ct)
-        for (k, v) in params
-            k == "boundary" && return v
-        end
+        found, value = _find_media_type_param(ct, "boundary")
+        return found ? value : ""
     catch
     end
     return ""
@@ -245,10 +177,10 @@ end
 
 function _parse_content_disposition(bytes::AbstractVector{UInt8}, start::Int, stop::Int)
     lo, hi = start, stop
-    while lo <= hi && _is_multipart_ows(bytes[lo])
+    while lo <= hi && _is_ows(bytes[lo])
         lo += 1
     end
-    while hi >= lo && _is_multipart_ows(bytes[hi])
+    while hi >= lo && _is_ows(bytes[hi])
         hi -= 1
     end
     lo <= hi || throw(BadRequestError("Malformed multipart Content-Disposition"))
@@ -265,14 +197,14 @@ function _parse_content_disposition(bytes::AbstractVector{UInt8}, start::Int, st
     has_filename = false
     filename = ""
     while i <= hi
-        while i <= hi && _is_multipart_ows(bytes[i])
+        while i <= hi && _is_ows(bytes[i])
             i += 1
         end
         i > hi && break
         bytes[i] == UInt8(';') ||
             throw(BadRequestError("Malformed multipart Content-Disposition"))
         i += 1
-        while i <= hi && _is_multipart_ows(bytes[i])
+        while i <= hi && _is_ows(bytes[i])
             i += 1
         end
         i > hi && break
@@ -282,13 +214,13 @@ function _parse_content_disposition(bytes::AbstractVector{UInt8}, start::Int, st
         end
         i == pstart && throw(BadRequestError("Malformed multipart Content-Disposition"))
         pname = _lower_ascii_string(bytes, pstart, i - 1)
-        while i <= hi && _is_multipart_ows(bytes[i])
+        while i <= hi && _is_ows(bytes[i])
             i += 1
         end
         (i <= hi && bytes[i] == UInt8('=')) ||
             throw(BadRequestError("Malformed multipart Content-Disposition"))
         i += 1
-        while i <= hi && _is_multipart_ows(bytes[i])
+        while i <= hi && _is_ows(bytes[i])
             i += 1
         end
         val, i = _read_param_value(bytes, i, hi)
@@ -346,10 +278,10 @@ function _parse_part_headers(bytes::AbstractVector{UInt8}, start::Int, stop::Int
         hname = _lower_ascii_string(bytes, i, hn_end)
         vstart = colon + 1
         vend = lstop
-        while vstart <= vend && _is_multipart_ows(bytes[vstart])
+        while vstart <= vend && _is_ows(bytes[vstart])
             vstart += 1
         end
-        while vend >= vstart && _is_multipart_ows(bytes[vend])
+        while vend >= vstart && _is_ows(bytes[vend])
             vend -= 1
         end
         for q in vstart:vend
@@ -385,7 +317,7 @@ end
     # closing delimiter: --boundary-- [LWSP] (end | CRLF epilogue)
     if j + 1 <= n && bytes[j] == UInt8('-') && bytes[j + 1] == UInt8('-')
         k = j + 2
-        while k <= n && _is_multipart_ows(bytes[k])
+        while k <= n && _is_ows(bytes[k])
             k += 1
         end
         k > n && return (2, n + 1)
@@ -396,7 +328,7 @@ end
     end
     # regular delimiter: --boundary [LWSP] CRLF
     k = j
-    while k <= n && _is_multipart_ows(bytes[k])
+    while k <= n && _is_ows(bytes[k])
         k += 1
     end
     if k + 1 <= n && bytes[k] == UInt8('\r') && bytes[k + 1] == UInt8('\n')
@@ -442,14 +374,23 @@ function _find_header_end(bytes::AbstractVector{UInt8}, start::Int)
     return nothing
 end
 
-function _parse_multipart_parts(data::AbstractVector{UInt8}, boundary::String)::Vector{Pair{String,Union{String,MultipartFile}}}
+struct _MultipartPart
+    name::String
+    has_filename::Bool
+    filename::String
+    content_type::String
+    body_start::Int
+    body_end::Int
+end
+
+function _scan_multipart(data::AbstractVector{UInt8}, boundary::String)::Vector{_MultipartPart}
     bbytes = codeunits(boundary)
     n = length(data)
     n == 0 && throw(BadRequestError("Empty multipart body"))
     first_delim = _find_delimiter(data, 1, bbytes)
     first_delim === nothing && throw(BadRequestError("Multipart boundary not found"))
     _, first_kind, after = first_delim
-    parts = Pair{String,Union{String,MultipartFile}}[]
+    parts = _MultipartPart[]
     first_kind == 2 && return parts
     pos = after
     while true
@@ -469,21 +410,32 @@ function _parse_multipart_parts(data::AbstractVector{UInt8}, boundary::String)::
             di >= body_start + 2 || throw(BadRequestError("Malformed multipart delimiter"))
             body_end = di - 3
         end
-        # Unselected file inputs (filename="") are ignored; all other parts are
-        # preserved in order (duplicates included).
         if !(has_filename && isempty(filename))
-            if has_filename
-                file_data = view(data, body_start:body_end)
-                push!(parts, Pair{String,Union{String,MultipartFile}}(name,
-                    MultipartFile(name, filename, content_type, file_data)))
-            else
-                value = body_end >= body_start ?
-                    String(data[body_start:body_end]) : ""
-                push!(parts, Pair{String,Union{String,MultipartFile}}(name, value))
-            end
+            push!(parts, _MultipartPart(name, has_filename, filename, content_type,
+                body_start, body_end))
         end
         dkind == 2 && break
         pos = after
+    end
+    return parts
+end
+
+@inline function _multipart_value(data::AbstractVector{UInt8}, part::_MultipartPart)
+    if part.has_filename
+        return MultipartFile(part.name, part.filename, part.content_type,
+            view(data, part.body_start:part.body_end))
+    end
+    return part.body_end >= part.body_start ?
+        String(data[part.body_start:part.body_end]) : ""
+end
+
+function _parse_multipart_parts(data::AbstractVector{UInt8}, boundary::String)::Vector{Pair{String,Union{String,MultipartFile}}}
+    scanned = _scan_multipart(data, boundary)
+    parts = Pair{String,Union{String,MultipartFile}}[]
+    sizehint!(parts, length(scanned))
+    for part in scanned
+        push!(parts, Pair{String,Union{String,MultipartFile}}(part.name,
+            _multipart_value(data, part)))
     end
     return parts
 end
@@ -493,8 +445,8 @@ function _parse_multipart(data::AbstractVector{UInt8}, boundary::String)::Dict{S
     _valid_multipart_boundary(boundary) ||
         throw(BadRequestError("Invalid multipart boundary"))
     result = Dict{String,Union{String,MultipartFile}}()
-    for (name, value) in _parse_multipart_parts(data, boundary)
-        result[name] = value
+    for part in _scan_multipart(data, boundary)
+        result[part.name] = _multipart_value(data, part)
     end
     return result
 end
