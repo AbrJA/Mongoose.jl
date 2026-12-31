@@ -467,21 +467,21 @@ ws!(f::Function, server::AbstractServer, path::AbstractString; kwargs...) =
     ws!(server, path, f; kwargs...)
 
 """
-    serve!(server, directory; uri_prefix="/")
+    assets!(server, directory; prefix="/")
 
-Serve static files from `directory` under `uri_prefix` on the URL. The
-directory is the positional argument; the URL prefix is always the keyword
-(so the two can never be silently swapped).
+Serve static files from `directory` under `prefix` on the URL. The directory
+is the positional argument; the URL prefix is always the keyword (so the two
+can never be silently swapped).
 
 Dotfiles (`.env`, `.git`, …) are not served; `.well-known` is allowed for
-ACME challenges and `security.txt`. Symlinks inside the directory are
-followed by the OS, so do not place links that escape the root.
+ACME challenges and `security.txt`. Symlinks inside the directory are followed
+by the OS, so do not place links that escape the root.
 """
-function serve!(server::AbstractServer, directory::AbstractString; uri_prefix::AbstractString="/")
+function assets!(server::AbstractServer, directory::AbstractString; prefix::AbstractString="/")
     _ensure_registratable(server, "static mounts")
     dir = rstrip(abspath(directory), '/')
-    isdir(dir) || throw(ArgumentError("serve!: directory does not exist: $dir"))
-    prefix = "/" * lstrip(rstrip(uri_prefix, '/'), '/')
-    push!(server.mounts, (dir, prefix))
+    isdir(dir) || throw(ArgumentError("assets!: directory does not exist: $dir"))
+    mount_prefix = "/" * lstrip(rstrip(prefix, '/'), '/')
+    push!(server.mounts, (dir, mount_prefix))
     return server
 end

@@ -1,3 +1,5 @@
+import Mongoose: AbstractRouter
+
 @testset "Pluggable router (AbstractRouter protocol)" begin
     r = DictRouter()
     @test r isa AbstractRouter

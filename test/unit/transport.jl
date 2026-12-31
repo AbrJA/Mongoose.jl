@@ -1,3 +1,5 @@
+import Mongoose: AbstractTransport
+
 @testset "Transport capability traits + FakeTransport (FFI-free)" begin
     # Router contents use `haswsroutes`; `can*` is transport capability only.
     r = Router()
@@ -16,7 +18,7 @@
     @test client isa AbstractTransport
     @test Mongoose.supportsws(client) == false
     @test Mongoose.supportstls(client) == false
-    @test Mongoose.supportsstream(client) == true
+    @test Mongoose.supportsstreaming(client) == true
 
     resp = client(:get, "/hi")
     @test resp.status == 200

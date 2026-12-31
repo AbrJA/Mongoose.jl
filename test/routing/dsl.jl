@@ -70,18 +70,18 @@ end
 @testset "ws! do-block form" begin
     app = App()
     ws!(app, "/chat") do msg, client
-        Message("Echo: " * String(msg.data))
+        WSMessage("Echo: " * String(msg.data))
     end
     @test Mongoose.haswsroutes(app)
     ep = Mongoose.getwsendpoint(app, "/chat")
     @test ep !== nothing
     req = Request(:get, "/chat", Dict{String,String}(), Pair{String,String}[], "")
     client = WSClient(1, "/chat", NamedTuple(), req, Dict{Symbol,Any}())
-    @test ep.on_message(Message("hi"), client).data == "Echo: hi"
+    @test ep.on_message(WSMessage("hi"), client).data == "Echo: hi"
 
     r = Router()
     ws!(r, "/chat") do msg, client
-        Message("r")
+        WSMessage("r")
     end
     @test Mongoose.Kernel.haswsroutes(r)
 end

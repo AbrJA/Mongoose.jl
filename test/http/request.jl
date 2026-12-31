@@ -88,7 +88,7 @@ end
 @testset "Multipart chunked request (strict parser)" begin
     s = App()
     route!(s, :post, "/mp") do req
-        parts = parsemultipart_parts(req)
+        parts = multipartparts(req)
         files = [v for (k, v) in parts if k == "file" && v isa MultipartFile]
         json((parts = length(parts), files = length(files), data = String(files[1].data)))
     end

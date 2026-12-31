@@ -1,3 +1,5 @@
+import Mongoose: close!
+
 @testset "FakeTransport" begin
     app = App()
     route!(app, :get, "/hello") do req

@@ -1,3 +1,5 @@
+import Mongoose: process, PipelineContext
+
 @testset "Router edge cases" begin
     @testset "Float64 typed parameter" begin
         s = App()
@@ -157,7 +159,7 @@ end
     frozen = Router()
     route!(frozen, :get, "/known", req -> text("ok"))
     freeze!(frozen)
-    ctx = RequestContext(frozen)
+    ctx = PipelineContext(frozen)
     for method in (:unknown, :brew, :PROPFIND)
         @test process(ctx, Request(method, "/known", Dict{String,String}(),
                                    Pair{String,String}[], "")).status == 501
@@ -171,6 +173,6 @@ end
     end
     @test Mongoose.Kernel.matchroute(sr, :unknown, "/known") isa
           Mongoose.Kernel.MethodNotImplemented
-    @test process(RequestContext(sr), Request(:brew, "/known", Dict{String,String}(),
+    @test process(PipelineContext(sr), Request(:brew, "/known", Dict{String,String}(),
                                               Pair{String,String}[], "")).status == 501
 end

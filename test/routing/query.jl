@@ -1,3 +1,5 @@
+import Mongoose: AbstractRouter
+
 @testset "Query string handling" begin
     app = App()
     route!(app, :get, "/search") do req

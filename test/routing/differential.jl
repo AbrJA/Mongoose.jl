@@ -1,6 +1,8 @@
 # Differential dispatch: generic Router, freeze!-compiled table, and StaticRouter
 # must agree on (status, body, Allow) for random tables (deterministic LCG).
 
+import Mongoose: process, PipelineContext
+
 mutable struct _DiffRNG
     s::UInt64
 end
@@ -44,7 +46,7 @@ function _diff_static_route(method::Symbol, path::String, id::Int, cache)
 end
 
 function _diff_outcome(router, method::Symbol, path::String)
-    res = process(RequestContext(router),
+    res = process(PipelineContext(router),
                   Request(method, path, Dict{String,String}(), Pair{String,String}[], ""))
     return (res.status, res.body, get(res.headers, "allow", nothing))
 end

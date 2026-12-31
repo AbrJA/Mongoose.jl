@@ -12,7 +12,7 @@ Send a WebSocket frame (text or binary, auto-detected).
 """
 send_ws_frame!(conn::MgConnection, data::String) = mg_ws_send(conn, data, WS_OP_TEXT)
 send_ws_frame!(conn::MgConnection, data::Vector{UInt8}) = mg_ws_send(conn, data, WS_OP_BINARY)
-send_ws_frame!(conn::MgConnection, msg::Message) = send_ws_frame!(conn, msg.data)
+send_ws_frame!(conn::MgConnection, msg::WSMessage) = send_ws_frame!(conn, msg.data)
 
 # Bytes queued in Mongoose's send buffer for this connection (not yet accepted
 # by the socket). Poll-thread only.

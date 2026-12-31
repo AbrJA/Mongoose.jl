@@ -1,13 +1,15 @@
 # Hot-path perf guards: loose (~2x) allocation ceilings; baselines in julia-performance skill.
 
+import Mongoose: PipelineContext, process
+
 @testset "Hot-path allocation ceilings" begin
     frozen = Router()
     route!(frozen, :get, "/", r -> text("ok"))
     route!(frozen, :get, "/users/:id::Int", (r, id) -> text("u"))
     freeze!(frozen)
 
-    ctx = RequestContext(frozen)
-    ctx_mw = RequestContext(frozen; middlewares=(cors(), etag()))
+    ctx = PipelineContext(frozen)
+    ctx_mw = PipelineContext(frozen; middlewares=(cors(), etag()))
     req = Request(:get, "/", Dict{String,String}(), Pair{String,String}[], "")
     reqp = Request(:get, "/users/42", Dict{String,String}(), Pair{String,String}[], "")
 
@@ -26,7 +28,7 @@
     route!(scoped, :get, "/", r -> text("ok");
            middleware=((req, next) -> next(), (req, next) -> next()))
     freeze!(scoped)
-    ctx_scoped = RequestContext(scoped)
+    ctx_scoped = PipelineContext(scoped)
     scoped_call() = process(ctx_scoped, req)
     scoped_call()
     @test @allocated(scoped_call()) <= 400
@@ -37,8 +39,8 @@ end
     route!(frozen, :get, "/", r -> text("ok"))
     freeze!(frozen)
     noop = (req, next) -> next()
-    ctx1 = RequestContext(frozen; middlewares=(noop,))
-    ctx8 = RequestContext(frozen; middlewares=ntuple(_ -> noop, 8))
+    ctx1 = PipelineContext(frozen; middlewares=(noop,))
+    ctx8 = PipelineContext(frozen; middlewares=ntuple(_ -> noop, 8))
     req = Request(:get, "/", Dict{String,String}(), Pair{String,String}[], "")
     f1() = process(ctx1, req)
     f8() = process(ctx8, req)
@@ -54,7 +56,7 @@ end
     frozen = Router()
     route!(frozen, :get, "/", r -> text("ok"))
     freeze!(frozen)
-    ctx = RequestContext(frozen; services=(db="pool",))
+    ctx = PipelineContext(frozen; services=(db="pool",))
     req = Request(:get, "/", Dict{String,String}(), Pair{String,String}[], "")
     f() = process(ctx, req)
     f()

@@ -370,7 +370,7 @@ end
       pages, exception handlers, lifecycle hooks).
     - `app.executor` — `SyncExecutor` or `AsyncExecutor` (the worker pool).
 """
-struct App{R<:AbstractRouter,E<:AbstractExecutor,C<:RequestContext} <: AbstractServer
+struct App{R<:AbstractRouter,E<:AbstractExecutor,C<:PipelineContext} <: AbstractServer
     config::ServerConfig
     runtime::RunState
     router::R
@@ -380,7 +380,7 @@ struct App{R<:AbstractRouter,E<:AbstractExecutor,C<:RequestContext} <: AbstractS
 
     function App{R,E,C}(config::ServerConfig, runtime::RunState, router::R,
                         mounts::Vector{Tuple{String,String}},
-                        executor::E, context::C) where {R<:AbstractRouter,E<:AbstractExecutor,C<:RequestContext}
+                        executor::E, context::C) where {R<:AbstractRouter,E<:AbstractExecutor,C<:PipelineContext}
         return new{R,E,C}(config, runtime, router, mounts, executor, context)
     end
 end
@@ -389,7 +389,7 @@ end
 # statically typed (and JET-clean) instead of `typeof(union)`.
 function _build_app(config::ServerConfig, runtime::RunState, router::R,
                     mounts::Vector{Tuple{String,String}},
-                    context::C, executor::E) where {R<:AbstractRouter,E<:AbstractExecutor,C<:RequestContext}
+                    context::C, executor::E) where {R<:AbstractRouter,E<:AbstractExecutor,C<:PipelineContext}
     return App{R,E,C}(config, runtime, router, mounts, executor, context)
 end
 
@@ -438,11 +438,11 @@ function App(executor::AbstractExecutor;
     rs = RunState()
     rs.tls = tls   # raw TLSConfig material; normalized at start!
     mws = asmiddlewaretuple(middleware)
-    ctx = RequestContext(router; middlewares=mws, errors=errors, services=services)
+    ctx = PipelineContext(router; middlewares=mws, errors=errors, services=services)
     app = _build_app(cfg, rs, router, Tuple{String,String}[], ctx, executor)
     # attach! may rebuild a middleware; re-context so the App type stays concrete.
     attached = map(mw -> attach!(mw, app), mws)
-    ctx = RequestContext(router; middlewares=attached, errors=errors, services=services)
+    ctx = PipelineContext(router; middlewares=attached, errors=errors, services=services)
     return _build_app(cfg, rs, router, Tuple{String,String}[], ctx, executor)
 end
 
@@ -581,7 +581,7 @@ struct BackgroundTask{F}
     f::F
 end
 
-@inline function _add_start_hook(ctx::RequestContext, hook::H) where {H}
+@inline function _add_start_hook(ctx::PipelineContext, hook::H) where {H}
     return Kernel._rebuild_context(ctx, merge(ctx.registries, (; hooks_start=(ctx.registries.hooks_start..., hook))))
 end
 
@@ -628,13 +628,13 @@ function provide(app::App{R,E,C}, services::NamedTuple) where {R,E,C}
 end
 
 function _provide(app::App{R,E,C}, services::S) where {R,E,C,S<:NamedTuple}
-    ctx = RequestContext(app.router, app.context.middlewares,
+    ctx = PipelineContext(app.router, app.context.middlewares,
                          merge(app.context.registries, (; services)))
     return _with_context(app, ctx)
 end
 
-# Rebuild an App with a new RequestContext; all other state is shared.
-function _with_context(app::App{R,E}, ctx::C) where {R,E,C<:RequestContext}
+# Rebuild an App with a new PipelineContext; all other state is shared.
+function _with_context(app::App{R,E}, ctx::C) where {R,E,C<:PipelineContext}
     return App{R,E,C}(app.config, app.runtime, app.router, app.mounts,
                       app.executor, ctx)
 end
@@ -778,10 +778,10 @@ end
 
 function _compose(app::App{R,E,C}, wrapped::M) where {R,E,C,M<:AbstractMiddleware}
     mws = (app.context.middlewares..., wrapped)
-    ctx = RequestContext(app.router, mws, app.context.registries)
+    ctx = PipelineContext(app.router, mws, app.context.registries)
     newapp = _with_context(app, ctx)
     attached = attach!(wrapped, newapp)
-    ctx = RequestContext(app.router, (app.context.middlewares..., attached),
+    ctx = PipelineContext(app.router, (app.context.middlewares..., attached),
                          app.context.registries)
     return _with_context(app, ctx)
 end

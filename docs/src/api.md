@@ -64,7 +64,7 @@ MethodMap
 
 ```@docs
 process
-RequestContext
+PipelineContext
 getterminal
 invokeendpoint
 scopedmiddleware
@@ -110,9 +110,9 @@ ismediatype
 parsejson
 parseform
 parsemultipart
-parsemultipart_parts
-parsemultipart_each
-parsemultipart_file
+multipartparts
+eachmultipart
+multipartfile
 MultipartFile
 parsecookies
 context
@@ -146,7 +146,7 @@ basicauth
 logger
 health
 metrics
-security
+securityheaders
 compress
 etag
 AbstractMiddleware
@@ -154,7 +154,7 @@ FunctionMiddleware
 Logger
 Health
 Metrics
-Security
+SecurityHeaders
 Etag
 Cors
 Bearer
@@ -175,7 +175,7 @@ sse
 ## WebSocket
 
 ```@docs
-Message
+WSMessage
 WSClient
 sendws
 broadcastws
@@ -187,7 +187,7 @@ broadcastws
 onstart
 onstop
 background
-serve!
+assets!
 ```
 
 ## Configuration
@@ -216,11 +216,11 @@ SyncExecutor
 AsyncExecutor
 stop!
 FakeExecutor
-run!
+drain!
 AbstractTransport
 supportsws
 supportstls
-supportsstream
+supportsstreaming
 FakeTransport
 close!
 validate

@@ -118,7 +118,7 @@ router = @routes begin
     get("/users/:id::Int", get_user)
     get("/files/*path", serve_file)
 
-    ws("/chat", (msg, client) -> Message("Echo: " * String(msg.data)))
+    ws("/chat", (msg, client) -> WSMessage("Echo: " * String(msg.data)))
 
     group("/api"; middleware=(bearer(token),)) do api
         get("/items", list_items)          # GET /api/items
@@ -144,7 +144,7 @@ Any callable `(req, next) → Response` is middleware — no subtyping needed.
 Built-ins cover the common production stack:
 
 ```julia
-app = use(app, security())                        # OWASP headers
+app = use(app, securityheaders())                        # OWASP headers
 app = use(app, health())                          # /healthz /readyz /livez (paths configurable)
 app = use(app, metrics())                         # Prometheus /metrics
 app = use(app, cors(origins="https://myapp.com")) # CORS + preflight
@@ -155,13 +155,13 @@ app = use(app, ratelimit(max_requests=100, window_seconds=60))
 app = use(app, bearer("secret"); paths=["/api"]) # path-scoped auth
 app = use(app, apikey(["key-abc", "key-xyz"]))
 app = use(app, basicauth("admin", ENV["ADMIN_PASSWORD"]))
-serve!(app, "public"; uri_prefix="/static")             # C-level static files
+assets!(app, "public"; prefix="/static")             # C-level static files
 ```
 
 **Registration rule** — functions that change the app's typed configuration
 return a rebuilt `App`: `use`, `provide`, `trap`, `onstart`, `onstop`,
 `background`. Functions that mutate shared build-phase state keep the bang:
-`route!`, `ws!`, `serve!`, `mount!`.
+`route!`, `ws!`, `assets!`, `mount!`.
 
 Custom middleware — a closure or a small type:
 
@@ -184,9 +184,9 @@ parsejson(req)             # JSON object (AbstractDict) / array/...
 parsejson(req, T)          # typed JSON → T (nested structs, defaults)
 parseform(req)             # urlencoded body → Dict
 parsemultipart(req)        # multipart body → Dict/MultipartFile
-parsemultipart_parts(req)  # ordered parts Vector{Pair}, duplicates preserved
-parsemultipart_each(req) do name, value ... end
-parsemultipart_file(req)   # first uploaded "file" (or nothing)
+multipartparts(req)        # ordered parts Vector{Pair}, duplicates preserved
+eachmultipart(req)         # iterator of (name, value) pairs
+multipartfile(req)         # first uploaded "file" (or nothing)
 parsecookies(req)          # Cookie header → Dict
 hasquery(req)              # whether query params exist (no parsing)
 parsequery(req)            # whole query Dict (query(req, k) for typed lookups)
@@ -236,7 +236,7 @@ ws!(app, "/chat";
     on_message = (msg, client) -> begin
         # service(client.request, Val(:db)) for DI; client.request also has
         # headers and remote_addr.
-        Message("Echo: " * String(msg.data))
+        WSMessage("Echo: " * String(msg.data))
     end,
     on_close = client -> begin
         @info "disconnected" id=client.id
@@ -258,10 +258,10 @@ WebSocket paths support the same typed captures as HTTP routes:
 
 ```julia
 ws!(app, "/rooms/:id::Int") do msg, client
-    Message("room $(client.params.id): $(msg.data)")   # params::NamedTuple
+    WSMessage("room $(client.params.id): $(msg.data)")   # params::NamedTuple
 end
 ws!(app, "/files/*rest") do msg, client
-    Message("file $(client.params.rest)")
+    WSMessage("file $(client.params.rest)")
 end
 ```
 
@@ -321,7 +321,7 @@ Measure both on the target CPU allocation and watch the executor gauges in
 
 Units are explicit in every name: `_ms` for timeouts, `_seconds` for protocol
 durations, `_bytes` for sizes. Optional headers/features are disabled with
-`nothing` (e.g. `security(csp=nothing)`, `health(ready_path=nothing)`);
+`nothing` (e.g. `securityheaders(csp=nothing)`, `health(ready_path=nothing)`);
 timeouts/size limits use `0` where noted.
 
 HTTPS is native:
@@ -412,12 +412,13 @@ resp = client(:get, "/hello")
 ```
 
 For deterministic async tests, `FakeExecutor` queues jobs on `submit!` and
-runs them only when you call `run!`, in submission order:
+runs them only when you call `drain!`, in submission order:
 
 ```julia
+import Mongoose: submit!, drain!
 fe = FakeExecutor()
 submit!(fe, () -> "work")   # enqueued, not run
-@test run!(fe) == ["work"]  # FIFO, inline, no threads
+@test drain!(fe) == ["work"]  # FIFO, inline, no threads
 ```
 
 ---
@@ -428,7 +429,7 @@ Each boundary is a replacement point: `App(router=my_router)` swaps the
 router, `App()` runs inline (`SyncExecutor`), `App(n)` uses an `n`-worker
 `AsyncExecutor` (or inject explicitly with `App(executor=…)`), and
 `AbstractTransport` declares its capabilities (`supportsws`, `supportstls`,
-`supportsstream`).
+`supportsstreaming`).
 
 The facade exports the consumer surface; to *extend* the framework, import
 the extension types and functions you extend:

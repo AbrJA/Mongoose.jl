@@ -27,7 +27,7 @@ include("request.jl")       # Request, Headers, form/query helpers
 include("multipart.jl")     # MultipartFile + strict multipart/form-data parser
 include("response.jl")      # Response, StreamResponse, Cookie
 include("errors.jl")        # RouteError/ServerError/BindError, HTTPError hierarchy
-include("ws_types.jl")      # Message, WSEndpoint (+ internal Intent/Tagged/WSConn)
+include("ws_types.jl")      # WSMessage, WSEndpoint (+ internal Intent/Tagged/WSConn)
 include("validation.jl")    # validate(), ValidationError
 
 include("pipeline.jl")      # AbstractMiddleware, asmiddleware, runpipeline
@@ -54,7 +54,7 @@ include("etag.jl")
 
 export AbstractRequest, Request, Headers, asheaders, mergeheaders, context, parseform, header, query, hasquery, body,
     mediatype, ismediatype,
-    parsemultipart, parsemultipart_parts, parsemultipart_each, parsemultipart_file, MultipartFile,
+    parsemultipart, multipartparts, eachmultipart, multipartfile, MultipartFile,
     Response, StreamResponse, Cookie, setcookie, parsecookies, json, parsejson, html, text, redirect,
     Plain, Html, Css, Js, Json, Xml, Binary, mime, contenttypepair, encode, decode,
     statusreason,
@@ -72,20 +72,20 @@ export AbstractRequest, Request, Headers, asheaders, mergeheaders, context, pars
     HTTPVersionNotSupportedError, VariantAlsoNegotiatesError, InsufficientStorageError,
     LoopDetectedError, NotExtendedError, NetworkAuthenticationRequiredError,
     validate, ValidationError,
-    Message, WSEndpoint, WSClient,
+    WSMessage, WSEndpoint, WSClient,
     AbstractRouter, Router, MethodMap, RouteResult, Matched, NoMatch, MethodMismatch, ParamMismatch, MethodNotImplemented,
     SingleEndpoint, matchroute, hasroute,
     StaticRouter, @routes,
     gethandler, getendpoint, sethandler!, haswsroutes, getwsendpoint, matchws,
     route!, ws!, group, group!, RouteGroup, mount!,
-    Endpoint, errorresponse, process, RequestContext, freeze!, isfrozen, getterminal,
+    Endpoint, errorresponse, process, PipelineContext, freeze!, isfrozen, getterminal,
     invokeendpoint, scopedmiddleware,
     AbstractMiddleware, PathFilter, runpipeline, FunctionMiddleware, asmiddleware, asmiddlewares, asmiddlewaretuple, attach!,
-    AbstractExecutor, SyncExecutor, FakeExecutor, run!, submit!, start!, stop!,
-    AbstractTransport, supportsws, supportstls, supportsstream,
+    AbstractExecutor, SyncExecutor, FakeExecutor, drain!, submit!, start!, stop!,
+    AbstractTransport, supportsws, supportstls, supportsstreaming,
     Cors, Bearer, ApiKey, BasicAuth, RateLimit, Compress, Logger, Health,
-    Metrics, Security, Etag,
-    cors, ratelimit, bearer, apikey, basicauth, logger, health, metrics, security, compress, etag,
+    Metrics, SecurityHeaders, Etag,
+    cors, ratelimit, bearer, apikey, basicauth, logger, health, metrics, securityheaders, compress, etag,
     parsequery, stripquery, formatheaders, urldecode, asstrings,
     SSEWriter, emit, sse
 

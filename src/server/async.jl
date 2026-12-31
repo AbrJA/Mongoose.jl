@@ -264,7 +264,7 @@ function drain_poll!(app::App)
     expire_timeouts!(app) && (did_send = true)
     did_send && mg_mgr_poll(app.runtime.manager.ptr, 0)
     # The event loop may already have exited during shutdown; drain streams
-    # here too so `drain!` can actually finish them (poll-thread only).
+    # here too so `drain_server!` can actually finish them (poll-thread only).
     drain_streams!(app)
 end
 
@@ -280,7 +280,7 @@ _dispatch_replies!(::SyncExecutor, app::App)::Bool = false
 end
 
 # Send one WS frame on the poll thread; false when dropped (slow reader) or failed.
-function _send_ws_message!(app::App, conn::MgConnection, payload::Message)::Bool
+function _send_ws_message!(app::App, conn::MgConnection, payload::WSMessage)::Bool
     cap = app.config.send_buffer_bytes
     if cap > 0 && _send_buffered(conn) >= cap
         # Slow reader: drop the frame (observable via mongoose_ws_frames_dropped).

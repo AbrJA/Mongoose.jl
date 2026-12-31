@@ -5,13 +5,13 @@ using PrecompileTools
 import JSON
 
 # Facade exports the user surface only; extension protocols live in Kernel.
-export App, AbstractServer, ServerConfig, Router, AbstractRouter, Request, Response, StreamResponse,
+export App, ServerConfig, Router, Request, Response, StreamResponse,
     StaticRouter, @routes,
     Plain, Html, Json, Css, Js, Xml, Binary,
-    start!, shutdown!, isrunning, url, route!, use, serve!, trap, onstart, onstop,
+    start!, shutdown!, isrunning, url, route!, use, assets!, trap, onstart, onstop,
     context, Cookie, Headers, setcookie, parsecookies, parseform, header,
-    ws!, broadcastws, sendws, Message, WSClient,
-    cors, ratelimit, bearer, apikey, basicauth, logger, health, metrics, security, compress, etag,
+    ws!, broadcastws, sendws, WSMessage, WSClient,
+    cors, ratelimit, bearer, apikey, basicauth, logger, health, metrics, securityheaders, compress, etag,
     RouteError, ServerError, BindError,
     HTTPError, errorstatus,
     BadRequestError, UnauthorizedError, PaymentRequiredError, ForbiddenError,
@@ -27,18 +27,14 @@ export App, AbstractServer, ServerConfig, Router, AbstractRouter, Request, Respo
     LoopDetectedError, NotExtendedError, NetworkAuthenticationRequiredError,
     TLSConfig,
     provide, service, services, withservices, background,
-    AbstractExecutor, SyncExecutor, AsyncExecutor, FakeExecutor, run!,
-    submit!, stop!, haspending,
-    AbstractTransport, FakeTransport, close!,
-    supportsws, supportstls, supportsstream,
-    AbstractMiddleware,
+    SyncExecutor, AsyncExecutor, FakeExecutor,
+    FakeTransport,
     group, group!, RouteGroup, mount!,
     freeze!, isfrozen,
-    RequestContext, process,
     SSEWriter, emit, sse,
     json, parsejson, html, text, redirect,
     query, hasquery, parsequery, body, mediatype, ismediatype,
-    parsemultipart, parsemultipart_parts, parsemultipart_each, parsemultipart_file, MultipartFile,
+    parsemultipart, multipartparts, eachmultipart, multipartfile, MultipartFile,
     validate, ValidationError
 
 # --- Core layer (transport-agnostic, no FFI) ---
@@ -47,7 +43,7 @@ using .Kernel
 # Server/transport layers extend these core generics; `using` alone is read-only.
 import .Kernel: route!, ws!,
     submit!, start!, stop!, haspending,
-    supportsws, supportstls, supportsstream,
+    supportsws, supportstls, supportsstreaming,
     freeze!, isfrozen, matchroute, hasroute, haswsroutes, getwsendpoint,
     attach!, getterminal, errorresponse
 
@@ -106,7 +102,7 @@ end
             get("/", req -> Response(200, Pair{String,String}[], ""))
             get("/users/:id::Int", (req, id) -> Response(200, Pair{String,String}[], ""))
         end
-        static_ctx = RequestContext(static_router)
+        static_ctx = PipelineContext(static_router)
         process(static_ctx, Request(:get, "/", Dict{String,String}(), Pair{String,String}[], ""))
         process(static_ctx, Request(:get, "/users/1", Dict{String,String}(), Pair{String,String}[], ""))
 
@@ -148,15 +144,16 @@ end
             "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\ndata\r\n--B--\r\n",
             nothing)
         parsemultipart(mp_req)
-        parsemultipart_parts(mp_req)
-        parsemultipart_each((name, value) -> nothing, mp_req)
-        parsemultipart_file(mp_req)
+        multipartparts(mp_req)
+        for _ in eachmultipart(mp_req)
+        end
+        multipartfile(mp_req)
 
         # --- Remote address (field + handler read) ---
         raddr_req = Request(:get, "/who", Dict{String,String}(), Pair{String,String}[],
             "", nothing, "10.1.2.3")
         route!(router, :get, "/who", req -> req.remote_addr)
-        process(RequestContext(router), raddr_req)
+        process(PipelineContext(router), raddr_req)
 
         # --- String utilities ---
         Kernel.sanitize_header_value("abc-123")
@@ -167,7 +164,7 @@ end
         cors(); cors(origins="https://example.com")
         logger(); ratelimit(); bearer(t -> true)
         apikey(keys=Set(["k"])); apikey("k"); health(); metrics()
-        etag()
+        securityheaders(); etag()
 
         # --- Input normalization ---
         asheaders("x" => "1"); asheaders(Headers())
@@ -176,7 +173,7 @@ end
         # --- WebSocket client handle ---
         wsreq = Request(:get, "/ws", Dict{String,String}(), Pair{String,String}[], "")
         WSClient(1, "/ws", NamedTuple(), wsreq, Dict{Symbol,Any}())
-        Message("hi")
+        WSMessage("hi")
 
         # --- App construction ---
         app = App()
@@ -208,7 +205,7 @@ end
         matchroute(frozen, :get, "/users/1")
         matchroute(frozen, :get, "/files/a/b")
         invokeendpoint(Endpoint(req -> Response(200, Pair{String,String}[], "e")), req, ())
-        frozen_ctx = RequestContext(frozen)
+        frozen_ctx = PipelineContext(frozen)
         process(frozen_ctx, req)
         process(frozen_ctx,
             Request(:get, "/users/7", Dict{String,String}(), Pair{String,String}[], ""))
