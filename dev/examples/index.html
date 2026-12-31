@@ -85,7 +85,7 @@ route!(router, :get, &quot;/users/:id::Int&quot;, (req, id) -&gt;
     json(Dict(&quot;id&quot; =&gt; id, &quot;name&quot; =&gt; &quot;User $id&quot;, &quot;active&quot; =&gt; true))
 )
 
-# Parse JSON request body with json()
+# Parse JSON request body with parsejson()
 route!(router, :post, &quot;/users&quot;, req -&gt; begin
     data = parsejson(req)  # JSON object (AbstractDict) / array
     json(Dict(&quot;created&quot; =&gt; data[&quot;name&quot;]); status=201)
@@ -98,8 +98,14 @@ struct CreateUser
     age::Int
 end
 
+# Typed JSON decode; malformed/mismatched bodies throw BadRequestError (400)
+route!(router, :post, &quot;/users/parsed&quot;, req -&gt; begin
+    user = parsejson(req, CreateUser)
+    json(Dict(&quot;name&quot; =&gt; user.name); status=201)
+end)
+
 route!(router, :post, &quot;/users/typed&quot;, req -&gt; begin
-    user = validate(req, CreateUser)  # parses + validates; throws ValidationError
+    user = validate(req, CreateUser)  # typed decode; throws ValidationError (422)
     json(Dict(&quot;name&quot; =&gt; user.name, &quot;email&quot; =&gt; user.email))
 end)
 
@@ -126,7 +132,11 @@ end)</code></pre><p>Use <code>parsemultipart_parts(req)</code> (ordered <code>Ve
 end)
 
 app = App(4; router=router, max_body_bytes=10_000_000)  # 10MB limit
-start!(app; port=8080)</code></pre><h2 id="Middleware-Stack"><a class="docs-heading-anchor" href="#Middleware-Stack">Middleware Stack</a><a id="Middleware-Stack-1"></a><a class="docs-heading-anchor-permalink" href="#Middleware-Stack" title="Permalink"></a></h2><pre><code class="language-julia hljs">using Mongoose
+start!(app; port=8080)</code></pre><p>For the common single-file field, <code>parsemultipart_file(req, name)</code> returns the first matching <code>MultipartFile</code> (with a zero-copy <code>data</code> view) or <code>nothing</code>. <code>parsemultipart_each(f, req)</code> iterates parts via callback (do-block supported) without building a <code>Vector{Pair}</code>; both validate the complete body before returning or invoking callbacks:</p><pre><code class="language-julia hljs">route!(router, :post, &quot;/avatar&quot;, req -&gt; begin
+    file = parsemultipart_file(req, &quot;avatar&quot;)
+    file === nothing &amp;&amp; throw(BadRequestError(&quot;avatar required&quot;))
+    json((name = file.filename, size = length(file.data)))
+end)</code></pre><h2 id="Middleware-Stack"><a class="docs-heading-anchor" href="#Middleware-Stack">Middleware Stack</a><a id="Middleware-Stack-1"></a><a class="docs-heading-anchor-permalink" href="#Middleware-Stack" title="Permalink"></a></h2><pre><code class="language-julia hljs">using Mongoose
 
 router = Router()
 route!(router, :get, &quot;/&quot;, req -&gt; json(Dict(&quot;status&quot; =&gt; &quot;ok&quot;)))
@@ -445,4 +455,4 @@ app = provide(app, (env = get(ENV, &quot;APP_ENV&quot;, &quot;production&quot;),
 # Static assets
 serve!(app, &quot;public&quot;; uri_prefix=&quot;/static&quot;)
 
-start!(app; host=&quot;0.0.0.0&quot;, port=parse(Int, get(ENV, &quot;PORT&quot;, &quot;8080&quot;)))</code></pre></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../">« Introduction</a><a class="docs-footer-nextpage" href="../performance/">Performance &amp; Deployment »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Wednesday 30 December 2026 23:30">Wednesday 30 December 2026</span>. Using Julia version 1.13.6.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
+start!(app; host=&quot;0.0.0.0&quot;, port=parse(Int, get(ENV, &quot;PORT&quot;, &quot;8080&quot;)))</code></pre></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../">« Introduction</a><a class="docs-footer-nextpage" href="../performance/">Performance &amp; Deployment »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Thursday 31 December 2026 17:26">Thursday 31 December 2026</span>. Using Julia version 1.13.6.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
