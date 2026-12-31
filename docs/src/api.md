@@ -103,6 +103,7 @@ setcookie
 
 ```@docs
 query
+hasquery
 body
 parsejson
 parseform

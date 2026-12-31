@@ -145,6 +145,12 @@ end
     @test @inferred(Mongoose.parse_method(Mongoose.MgStr(pointer("GET"), 3))) === :get
     @test @allocated(Mongoose.parse_method(Mongoose.MgStr(pointer("GET"), 3))) <= 16
     @test @inferred(Mongoose.Kernel.parsequery("a=1")) isa Dict{String,String}
+    noq = Request(:get, "/q", "/q", nothing, "", Headers(), "")
+    @test @inferred(Mongoose.hasquery(noq)) === false
+    @test @inferred(Mongoose.query(noq, "x", 1)) === 1
+    Mongoose.query(noq, "x", 1)
+    @test @allocated(Mongoose.query(noq, "x", 1)) == 0
+    @test @allocated(Mongoose.hasquery(noq)) == 0
     @test @inferred(Mongoose.statusreason(200)) isa String
     @test @inferred(Mongoose.Kernel.stripquery("/a?b=1")) isa SubString{String}
     @test @inferred(Mongoose.formatheaders(Headers(["A" => "1"]))) isa String

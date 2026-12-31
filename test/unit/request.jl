@@ -212,20 +212,31 @@ end
 @testset "lazy query parsing" begin
     # Pre-parsed (tests/FakeTransport): returned as-is.
     r1 = Request(:get, "/q?a=1", Dict("a" => "1"), Pair{String,String}[], "")
+    @test hasquery(r1)
     @test parsequery(r1) === r1.query
 
     # Transport-shaped: raw query string, parsed on first access and memoized.
     r2 = Request(:get, "/q?a=1&b=2", "/q", nothing, "a=1&b=2", Headers(), "")
     @test r2.query === nothing
+    @test hasquery(r2)
     @test parsequery(r2) == Dict("a" => "1", "b" => "2")
     @test parsequery(r2) === r2.query
     @test query(r2, "a") == "1"
     @test query(r2, "page", 2) == 2
 
-    # No query: empty dict, no error.
+    # No query: no parsing/allocation in query helpers; empty dict if parsed.
     r3 = Request(:get, "/q", "/q", nothing, "", Headers(), "")
-    @test isempty(parsequery(r3))
+    @test !hasquery(r3)
+    @test query(r3, "missing") === nothing
     @test query(r3, "missing", "none") == "none"
+    @test query(r3, "missing", 0) == 0
+    @test query(r3, "missing", false) === false
+    @test r3.query === nothing
+    @test isempty(parsequery(r3))
+
+    # Empty pre-parsed query is still "no query".
+    r4 = Request(:get, "/q", Dict{String,String}(), Pair{String,String}[], "")
+    @test !hasquery(r4)
 end
 
 @testset "Body parsing helpers" begin

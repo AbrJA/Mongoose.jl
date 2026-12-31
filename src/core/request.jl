@@ -229,6 +229,25 @@ underlying parser.)
 end
 
 """
+    hasquery(req) → Bool
+
+Return whether the request has query parameters without parsing the raw query
+string. Uses the pre-parsed query when available, otherwise checks the raw query.
+"""
+@inline function hasquery(req::Request)::Bool
+    q = req.query
+    q !== nothing && return !isempty(q)
+    return !isempty(req.query_raw)
+end
+
+@inline function _parsed_query(req::Request)::Union{Nothing,Dict{String,String}}
+    q = req.query
+    q !== nothing && return q
+    isempty(req.query_raw) && return nothing
+    return parsequery(req)
+end
+
+"""
     Request(; method, uri, query=Dict(), headers=Headers(), body="",
               context=nothing, services=nothing, remote_addr=nothing) → Request
 
@@ -309,32 +328,41 @@ flag = query(req, "debug", false) # Auto-parse to Bool
 ```
 """
 @inline function query(req::Request, key::String)::Union{String,Nothing}
-    return get(parsequery(req), key, nothing)
+    q = _parsed_query(req)
+    q === nothing && return nothing
+    return get(q, key, nothing)
 end
 
 @inline function query(req::Request, key::String, default::String)::String
-    return get(parsequery(req), key, default)
+    q = _parsed_query(req)
+    q === nothing && return default
+    return get(q, key, default)
 end
 
 @inline function query(req::Request, key::String, default::T)::T where {T<:Integer}
-    val = get(parsequery(req), key, nothing)
+    q = _parsed_query(req)
+    q === nothing && return default
+    val = get(q, key, nothing)
     val === nothing && return default
     parsed = tryparse(T, val)
     return parsed === nothing ? default : parsed
 end
 
 @inline function query(req::Request, key::String, default::T)::T where {T<:AbstractFloat}
-    val = get(parsequery(req), key, nothing)
+    q = _parsed_query(req)
+    q === nothing && return default
+    val = get(q, key, nothing)
     val === nothing && return default
     parsed = tryparse(T, val)
     return parsed === nothing ? default : parsed
 end
 
 @inline function query(req::Request, key::String, default::Bool)::Bool
-    val = get(parsequery(req), key, nothing)
+    q = _parsed_query(req)
+    q === nothing && return default
+    val = get(q, key, nothing)
     val === nothing && return default
-    lv = lowercase(val)
-    return lv == "true" || lv == "1" || lv == "yes"
+    return _ci_eq(val, "true") || _ci_eq(val, "1") || _ci_eq(val, "yes")
 end
 
 # ── Body parsing helpers ─────────────────────────────────────────────────────
