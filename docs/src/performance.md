@@ -41,7 +41,7 @@ app = App(Threads.nthreads();                 # App() = sync (inline handlers)
     max_connections    = 10_000,
 )
 
-app = use(app, security())
+app = use(app, securityheaders())
 app = use(app, etag())
 app = use(app, compress(min_size_bytes=1024))
 app = use(app, metrics()) # /metrics with counters, histogram, live gauges
@@ -174,7 +174,7 @@ Two constraints of the AOT profile (juliac/trim, not Mongoose):
 - **No dynamic `Router`.** Runtime registration (`route!`) is rejected by the
   verifier; use `@routes`/`StaticRouter`.
 
-Static mounts (`serve!`) and `@routes` WebSocket endpoints are trim-safe:
+Static mounts (`assets!`) and `@routes` WebSocket endpoints are trim-safe:
 mounts are concrete `(dir, prefix)` pairs served by the C helper, and WS
 upgrades/messages resolve typed handlers with no Dict lookup. WS is sync-only
 in AOT (the profile has no tasks). TLS is not trim-verified yet. The default

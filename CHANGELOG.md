@@ -19,10 +19,13 @@ All notable changes to Mongoose.jl are documented here. The format is based on
   OWS-tolerant, allocation-free Content-Type media type helpers. `parseform`
   now matches the exact media type (also accepting parameters/OWS) instead of
   prefix matching.
-- `parsemultipart_each(f, req)` (do-block supported) and
-  `parsemultipart_file(req, name="file")` selective multipart APIs. Parsing
-  validates the full body before callbacks/returns and avoids materializing
+- `multipartparts(req)`, `multipartfile(req, field="file")`, and `eachmultipart(req)`
+  (an iterator over `(name, value)` pairs) selective multipart APIs. Parsing
+  validates the full body before returning/iterating and avoids materializing
   unneeded text fields; `parsemultipart` fills its `Dict` directly.
+- `assets!(app, directory; prefix="/static")` replaces `serve!` for static
+  directory mounts; `securityheaders()` / `SecurityHeaders` replace
+  `security()` / `Security` to make the middleware's purpose explicit.
 - Typed JSON decoding via JSON.jl v1: `parsejson(req, T;
   unknown_fields=:ignore)` and `decode(Json, body, T)` materialize directly
   into structs (nested structs, defaults, `Union{Nothing,T}` fields). `validate`
@@ -30,6 +33,21 @@ All notable changes to Mongoose.jl are documented here. The format is based on
   coercion pass (small-object validation ~10× faster with ~6× fewer
   allocations; nested structs now validate correctly). `[compat] JSON` floor
   is `1.10`.
+
+### Changed
+- **Breaking API normalization**: `Message` → `WSMessage`, `RequestContext` →
+  `PipelineContext`, `run!` → `drain!` (FakeExecutor), `supportsstream` →
+  `supportsstreaming`, `serve!` → `assets!` with `uri_prefix` → `prefix`,
+  `security`/`Security` → `securityheaders`/`SecurityHeaders`,
+  `parsemultipart_parts` → `multipartparts`, `parsemultipart_each` →
+  `eachmultipart` (iterator), `parsemultipart_file` → `multipartfile`, and
+  `MultipartFile.name` → `MultipartFile.field`.
+- Facade exports trimmed: extension protocols (`AbstractServer`,
+  `AbstractRouter`, `AbstractExecutor`, `AbstractTransport`,
+  `AbstractMiddleware`, `PipelineContext`, `process`, `drain!`, `submit!`,
+  `stop!`, `haspending`, `close!`, `supportsws`, `supportstls`,
+  `supportsstreaming`) are imported explicitly from `Mongoose.Kernel`; concrete
+  executors/transports remain exported.
 
 ## [0.6.0] - 2026-12-29
 

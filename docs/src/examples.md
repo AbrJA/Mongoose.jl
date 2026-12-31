@@ -94,7 +94,7 @@ router = @routes begin
     get("/users/:id::Int", (req, id) -> json((id = id,)))
     get("/files/*path", (req, path) -> text("Requested: $path"))
     post("/echo", req -> text(body(req)); middleware = (cors(),))
-    ws("/chat", (msg, client) -> Message("Echo: " * String(msg.data)); on_open = (req, client) -> true)
+    ws("/chat", (msg, client) -> WSMessage("Echo: " * String(msg.data)); on_open = (req, client) -> true)
 
     group("/api"; middleware = (bearer(token),)) do api
         get("/items", list_items)                    # GET /api/items
@@ -204,12 +204,12 @@ route!(router, :post, "/upload", req -> begin
 end)
 ```
 
-Use `parsemultipart_parts(req)` (ordered `Vector{Pair{String,Union{String,MultipartFile}}}`)
+Use `multipartparts(req)` (ordered `Vector{Pair{String,Union{String,MultipartFile}}}`)
 when you need duplicate field names or validation of multiple file parts:
 
 ```julia
 route!(router, :post, "/upload-one", req -> begin
-    files = [v for (k, v) in parsemultipart_parts(req)
+    files = [v for (k, v) in multipartparts(req)
              if k == "file" && v isa MultipartFile]
     length(files) == 1 || throw(BadRequestError("exactly one file required"))
     json((size = length(files[1].data),))
@@ -219,15 +219,15 @@ app = App(4; router=router, max_body_bytes=10_000_000)  # 10MB limit
 start!(app; port=8080)
 ```
 
-For the common single-file field, `parsemultipart_file(req, name)` returns the
+For the common single-file field, `multipartfile(req, field)` returns the
 first matching `MultipartFile` (with a zero-copy `data` view) or `nothing`.
-`parsemultipart_each(f, req)` iterates parts via callback (do-block supported)
-without building a `Vector{Pair}`; both validate the complete body before
-returning or invoking callbacks:
+`eachmultipart(req)` returns an iterator over `(name, value)` pairs without
+building a `Vector{Pair}`; both validate the complete body before returning
+or iterating:
 
 ```julia
 route!(router, :post, "/avatar", req -> begin
-    file = parsemultipart_file(req, "avatar")
+    file = multipartfile(req, "avatar")
     file === nothing && throw(BadRequestError("avatar required"))
     json((name = file.filename, size = length(file.data)))
 end)
@@ -245,7 +245,7 @@ route!(router, :get, "/api/data", req -> json(Dict("data" => [1,2,3])))
 app = App(4; router=router)
 
 # Middleware runs in registration order
-app = use(app, security())                                     # Security headers
+app = use(app, securityheaders())                                     # Security headers
 app = use(app, health())                                       # /healthz, /readyz, /livez
 app = use(app, metrics())                                      # GET /metrics
 app = use(app, cors(origins="*"))                              # CORS headers
@@ -339,7 +339,7 @@ ws!(router, "/ws";
         @info "WS connected" uri=req.uri
         true
     end,
-    on_message = (msg, client) -> Message("Echo: " * String(msg.data)),
+    on_message = (msg, client) -> WSMessage("Echo: " * String(msg.data)),
     on_close = client -> @info "WS disconnected"
 )
 
@@ -372,7 +372,7 @@ WS paths take the same typed captures as HTTP routes (`:id::Int`, `:slug`,
 ```julia
 ws!(router, "/rooms/:id::Int";
     on_open = (req, client) -> subscribe_room(client.params.id),
-    on_message = (msg, client) -> Message("room $(client.params.id): $(msg.data)"),
+    on_message = (msg, client) -> WSMessage("room $(client.params.id): $(msg.data)"),
     on_close = client -> unsubscribe_room(client.params.id),
 )
 ```
@@ -397,7 +397,7 @@ router = Router()
 
 # Clients subscribe to stock updates
 ws!(router, "/stock";
-    on_message = (msg, client) -> Message("pong: " * String(msg.data)),
+    on_message = (msg, client) -> WSMessage("pong: " * String(msg.data)),
 )
 
 app = App(4; router=router)
@@ -463,7 +463,7 @@ app = App(4; router=router)
 
 # Serve files from "public/" directory at /static/* prefix
 # Supports Range requests, ETag, and gzip (handled at C level)
-serve!(app, "public"; uri_prefix="/static")
+assets!(app, "public"; prefix="/static")
 
 start!(app; port=8080)
 ```
@@ -637,14 +637,15 @@ resp = client(:get, "/hello"; query=Dict("foo" => "bar"))
 
 For deterministic async tests, `FakeExecutor` mirrors the `AsyncExecutor`
 contract (queued `submit!`, `haspending`, `start!`/`stop!`) but never spawns
-workers: jobs run only when the test calls `run!`, inline in submission
+workers: jobs run only when the test calls `drain!`, inline in submission
 order — no threads, no sleeps.
 
 ```julia
+import Mongoose: submit!, haspending, drain!
 fe = FakeExecutor()
 @test submit!(fe, () -> "first") == true   # enqueued, not run
 @test haspending(fe)
-@test run!(fe) == ["first"]                # FIFO, inline
+@test drain!(fe) == ["first"]                # FIFO, inline
 @test !haspending(fe)
 ```
 
@@ -672,7 +673,7 @@ app = App(parse(Int, get(ENV, "WORKERS", "4"));   # workers from the environment
 )
 
 # Full middleware stack
-app = use(app, security())
+app = use(app, securityheaders())
 app = use(app, health(ready_check = () -> true))
 # Custom probes: health(health_path="/health", ready_path="/ready", live_path=nothing)
 app = use(app, metrics())
@@ -689,7 +690,7 @@ app = trap(app, 503, json(Dict("error" => "Overloaded"); status=503))
 app = provide(app, (env = get(ENV, "APP_ENV", "production"),))
 
 # Static assets
-serve!(app, "public"; uri_prefix="/static")
+assets!(app, "public"; prefix="/static")
 
 start!(app; host="0.0.0.0", port=parse(Int, get(ENV, "PORT", "8080")))
 ```

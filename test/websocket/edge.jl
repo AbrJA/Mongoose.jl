@@ -4,7 +4,7 @@
         s = App(2)
         route!(s, :get, "/") do req; text("ok") end
         ws!(s, "/ws/close";
-            on_message = (msg, client) -> Message("ack"),
+            on_message = (msg, client) -> WSMessage("ack"),
             on_close = client -> (closed[] = true))
         with_server(s) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/ws/close") do ws
@@ -23,7 +23,7 @@
         route!(s, :get, "/") do req; text("ok") end
         ws!(s, "/ws/open";
             on_open = (req, client) -> (captured_uri[] = req.uri; true),
-            on_message = (msg, client) -> Message("ok"))
+            on_message = (msg, client) -> WSMessage("ok"))
         with_server(s) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/ws/open") do ws
                 HTTP.WebSockets.send(ws, "test")
@@ -41,7 +41,7 @@ end
     opened = Ref(false)
     ws!(s, "/ws";
         on_open = (req, client) -> (opened[] = true; error("open boom")),
-        on_message = (msg, client) -> (msg.data == "boom" ? error("msg boom") : Message("ok")),
+        on_message = (msg, client) -> (msg.data == "boom" ? error("msg boom") : WSMessage("ok")),
         on_close = client -> error("close boom"))
     with_server(s) do port
         HTTP.WebSockets.open("ws://127.0.0.1:$port/ws") do ws
@@ -65,7 +65,7 @@ end
             put!(started, n)
             n == 1 && take!(gate)
             put!(finished, n)
-            return Message("r$n")
+            return WSMessage("r$n")
         end)
         with_server(s) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/ordered") do ws
@@ -97,7 +97,7 @@ end
                 take!(gate)
                 return nothing
             end
-            return Message("r$n")
+            return WSMessage("r$n")
         end)
         with_server(s) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/ordered-none") do ws
@@ -121,7 +121,7 @@ end
             n = parse(Int, msg.data)
             put!(started, n)
             n == 1 && take!(gate)
-            return Message("r$n")
+            return WSMessage("r$n")
         end)
         with_server(s) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/unordered") do ws
@@ -141,7 +141,7 @@ end
 
 @testset "WS handshake validation (RFC 6455 §4.2.1)" begin
     s = App()
-    ws!(s, "/ws"; on_message = (msg, client) -> Message(msg.data))
+    ws!(s, "/ws"; on_message = (msg, client) -> WSMessage(msg.data))
     with_server(s) do port
         function handshake(extra::String)
             sock = Sockets.connect("127.0.0.1", port)
@@ -175,7 +175,7 @@ end
             put!(first_in, n)
             take!(gate)
         end
-        return Message("b$n")
+        return WSMessage("b$n")
     end)
     with_server(s) do port
         HTTP.WebSockets.open("ws://127.0.0.1:$port/burst") do ws

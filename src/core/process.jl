@@ -1,7 +1,7 @@
 """
     Request processing pipeline — the transport-agnostic request seam.
 
-    `process(ctx::RequestContext, req)` turns a `Kernel.Request`
+    `process(ctx::PipelineContext, req)` turns a `Kernel.Request`
     into a `Response`. It has no dependency on a server or on FFI types, so it
     can be exercised standalone (and by `FakeTransport`), and any transport (the C
     Mongoose adapter today, or a future pure-Julia one) can simply call it from
@@ -16,7 +16,7 @@ const DEFAULT_503 = Response(Plain, "503 Service Unavailable"; status=503)
 const DEFAULT_504 = Response(Plain, "504 Gateway Timeout"; status=504)
 
 """
-    RequestContext{R,M,G} — the app-level typed registry bundle.
+    PipelineContext{R,M,G} — the app-level typed registry bundle.
 
     Collapses the config that `process` needs into one object so the
     pipeline seam has a single argument: the router, the app-global middleware
@@ -31,22 +31,22 @@ const DEFAULT_504 = Response(Plain, "504 Gateway Timeout"; status=504)
 
     Standalone use (no server):
     ```julia
-    ctx = RequestContext(router; errors=errs, services=(db=pool,))
+    ctx = PipelineContext(router; errors=errs, services=(db=pool,))
     resp = process(ctx, Request(:get, "/", Dict{String,String}(), Pair{String,String}[], ""))
     ```
 """
-struct RequestContext{R<:AbstractRouter, M<:Tuple, G<:NamedTuple}
+struct PipelineContext{R<:AbstractRouter, M<:Tuple, G<:NamedTuple}
     router::R
     middlewares::M
     registries::G
 end
 
-Base.show(io::IO, ctx::RequestContext) =
-    print(io, "RequestContext(", length(ctx.middlewares), " middleware, ",
+Base.show(io::IO, ctx::PipelineContext) =
+    print(io, "PipelineContext(", length(ctx.middlewares), " middleware, ",
           length(ctx.registries.services), " services)")
 
 # Untyped kwargs: annotations here would widen inference of the rebuilt context.
-function RequestContext(router::AbstractRouter;
+function PipelineContext(router::AbstractRouter;
                         middlewares=(),
                         errors=Dict{Int,Response}(),
                         services=NamedTuple(),
@@ -57,12 +57,12 @@ function RequestContext(router::AbstractRouter;
     errs = Dict{Int,Response}(k => v for (k, v) in errors)
     registries = (; errors=errs, services, error_handlers, exception_handlers,
                   hooks_start, hooks_stop)
-    return RequestContext(router, Tuple(middlewares), registries)
+    return PipelineContext(router, Tuple(middlewares), registries)
 end
 
 # Rebuild a context with a new registries bundle while keeping router/middleware.
-@inline function _rebuild_context(ctx::RequestContext{R,M}, registries::G2) where {R,M,G2<:NamedTuple}
-    return RequestContext{R,M,G2}(ctx.router, ctx.middlewares, registries)
+@inline function _rebuild_context(ctx::PipelineContext{R,M}, registries::G2) where {R,M,G2<:NamedTuple}
+    return PipelineContext{R,M,G2}(ctx.router, ctx.middlewares, registries)
 end
 
 """
@@ -132,7 +132,7 @@ end
 Resolve the response for `status`: a static page first, then a dynamic handler
 (in registration order), then the built-in default.
 """
-@inline function errorresponse(ctx::RequestContext, req::Union{Request,Nothing},
+@inline function errorresponse(ctx::PipelineContext, req::Union{Request,Nothing},
                                status::Int)::Response
     page = get(ctx.registries.errors, status, nothing)
     page !== nothing && return page
@@ -140,7 +140,7 @@ Resolve the response for `status`: a static page first, then a dynamic handler
     return dynamic === nothing ? _default_error(status) : dynamic
 end
 
-@inline errorresponse(ctx::RequestContext, status::Int) = errorresponse(ctx, nothing, status)
+@inline errorresponse(ctx::PipelineContext, status::Int) = errorresponse(ctx, nothing, status)
 
 # --- Auto-serialization of non-Response handler returns ---
 
@@ -223,13 +223,13 @@ end
 
 # Built-in mapping for status-carrying exceptions: a custom error page for that
 # status (trap(app, status, …)) wins; otherwise reply with the message.
-@inline function _has_custom_error(ctx::RequestContext, status::Int)::Bool
+@inline function _has_custom_error(ctx::PipelineContext, status::Int)::Bool
     (!isempty(ctx.registries.errors) && haskey(ctx.registries.errors, status)) && return true
     isempty(ctx.registries.error_handlers) && return false
     return _has_error_handler(ctx.registries.error_handlers, status)
 end
 
-@inline function _http_error_response(ctx::RequestContext, req::Request,
+@inline function _http_error_response(ctx::PipelineContext, req::Request,
                                       status::Int, message::String,
                                       headers::Headers=Headers())::Response
     _has_custom_error(ctx, status) && return errorresponse(ctx, req, status)
@@ -238,7 +238,7 @@ end
 end
 
 # A caught HTTPError is the abstract UnionAll; the field + @nospecialize keep it resolvable.
-@inline _http_error_response(ctx::RequestContext, req::Request, @nospecialize(e::HTTPError)) =
+@inline _http_error_response(ctx::PipelineContext, req::Request, @nospecialize(e::HTTPError)) =
     _http_error_response(ctx, req, e.status, e.message, e.headers)
 
 # --- HEAD body semantics (RFC 9110 §3.1) ---
@@ -280,7 +280,7 @@ function _apply_bodyless_semantics(result)
 end
 
 """
-    process(ctx::RequestContext, request) → Response
+    process(ctx::PipelineContext, request) → Response
 
 Run the full pipeline: attach services to the request context, dispatch the
 request through any middleware then the router, apply custom error responses
@@ -288,8 +288,8 @@ for 4xx/5xx results, and map thrown exceptions (typed `trap` handlers
 first, then the built-in `HTTPError`/`ValidationError` mapping).
 
 # Arguments
-- `ctx::RequestContext` — router, middleware stack, error pages, DI services,
-  and typed exception handlers (see `RequestContext`).
+- `ctx::PipelineContext` — router, middleware stack, error pages, DI services,
+  and typed exception handlers (see `PipelineContext`).
 - `request::Request` — the transport-agnostic request.
 
 Middleware is composed with the matched route's scoped `Endpoint` middleware
@@ -297,16 +297,16 @@ Middleware is composed with the matched route's scoped `Endpoint` middleware
 the 404/405 producers — so interception middleware (CORS, health,
 metrics) observes all requests.
 """
-function process(ctx::RequestContext, request::Request)::Union{Response,StreamResponse}
+function process(ctx::PipelineContext, request::Request)::Union{Response,StreamResponse}
     request = _attach_services(request, ctx.registries.services)
     return _guarded_process(ctx, request) do
         _dispatch(ctx, request)
     end
 end
 
-@inline _dispatch(ctx::RequestContext, request::Request) = _process_pipeline(ctx, request)
+@inline _dispatch(ctx::PipelineContext, request::Request) = _process_pipeline(ctx, request)
 
-@inline function _process_pipeline(ctx::RequestContext, request::Request)
+@inline function _process_pipeline(ctx::PipelineContext, request::Request)
     compiled = getterminal(ctx.router, request)
     result = if compiled !== nothing
         # Compiled path: the terminal already fuses route-scoped middleware,
@@ -331,7 +331,7 @@ end
 @inline _ensure_401_challenge(x) = x
 
 # Shared exception/error-page guard for every dispatch strategy.
-@inline function _guarded_process(dispatch::F, ctx::RequestContext, request::Request) where {F}
+@inline function _guarded_process(dispatch::F, ctx::PipelineContext, request::Request) where {F}
     try
         result = dispatch()
         if result isa Response && _has_custom_error(ctx, result.status)

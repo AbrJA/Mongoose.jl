@@ -1,22 +1,22 @@
-struct Security <: AbstractMiddleware
+struct SecurityHeaders <: AbstractMiddleware
     headers::Vector{Pair{String,String}}
 end
 
 @doc """
-    Security — adds standard security headers to all responses.
+    SecurityHeaders — adds standard security headers to all responses.
 
     Protects against common web vulnerabilities (XSS, clickjacking, MIME
     sniffing).
-""" Security
+""" SecurityHeaders
 
-function (mw::Security)(request::Request, next::Function)
+function (mw::SecurityHeaders)(request::Request, next::Function)
     response = next()
     response isa Response || return response
     return mergeheaders(response, mw.headers; prepend=true)
 end
 
 """
-    security(; hsts_max_age_seconds, frame_options, content_type_options, referrer_policy, csp)
+    securityheaders(; hsts_max_age_seconds, frame_options, content_type_options, referrer_policy, csp)
 
 Create a security headers middleware. All headers are pre-computed at
 construction time. Each optional header is disabled with `nothing` (uniform
@@ -30,7 +30,7 @@ construction time. Each optional header is disabled with `nothing` (uniform
 - `referrer_policy::Union{Nothing,String}`: Referrer-Policy value (default: "strict-origin-when-cross-origin").
 - `csp::Union{Nothing,String}`: Content-Security-Policy value (default: nothing = not added).
 """
-function security(;
+function securityheaders(;
     hsts_max_age_seconds::Union{Nothing,Int}=31536000,
     frame_options::Union{Nothing,String}="DENY",
     content_type_options::Bool=true,
@@ -44,8 +44,8 @@ function security(;
     content_type_options && push!(headers, "X-Content-Type-Options" => "nosniff")
     referrer_policy !== nothing && push!(headers, "Referrer-Policy" => referrer_policy)
     csp !== nothing && push!(headers, "Content-Security-Policy" => csp)
-    return Security(headers)
+    return SecurityHeaders(headers)
 end
 
-Base.show(io::IO, mw::Security) =
-    print(io, "Security(", length(mw.headers), " headers)")
+Base.show(io::IO, mw::SecurityHeaders) =
+    print(io, "SecurityHeaders(", length(mw.headers), " headers)")

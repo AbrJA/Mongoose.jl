@@ -93,7 +93,7 @@ stop!(::SyncExecutor) = nothing
 
     Mirrors the `AsyncExecutor` contract (queued `submit!`, `haspending`,
     `start!`/`stop!`) but never spawns workers: jobs are queued and only run
-    when the test calls `run!`, inline in submission order. This makes
+    when the test calls `drain!`, inline in submission order. This makes
     reply-order/backpressure tests deterministic — no threads, no sleeps.
 
     ```julia
@@ -101,7 +101,7 @@ stop!(::SyncExecutor) = nothing
     submit!(fe, () -> "first")
     submit!(fe, () -> "second")
     @assert haspending(fe)
-    @assert run!(fe) == ["first", "second"]
+    @assert drain!(fe) == ["first", "second"]
     @assert !haspending(fe)
     ```
 """
@@ -122,12 +122,12 @@ haspending(fe::FakeExecutor) = !isempty(fe.jobs)
 submit!(fe::FakeExecutor, job) = (push!(fe.jobs, job); true)
 
 """
-    run!(fe::FakeExecutor) → Vector{Any}
+    drain!(fe::FakeExecutor) → Vector{Any}
 
 Run every queued job inline in submission order, clearing the queue and
 recording each result.
 """
-function run!(fe::FakeExecutor)
+function drain!(fe::FakeExecutor)
     ret = Any[]
     while !isempty(fe.jobs)
         job = popfirst!(fe.jobs)

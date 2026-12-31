@@ -104,7 +104,7 @@ end
     @test Mongoose.matchroute(r, :get, "/a") isa Mongoose.Matched
 
     # A frozen router keeps working through the full pipeline.
-    res = Mongoose.process(Mongoose.RequestContext(r),
+    res = Mongoose.process(Mongoose.PipelineContext(r),
         Request(:get, "/a", Dict{String,String}(), Pair{String,String}[], ""))
     @test res.status == 200
     @test res.body == "a"
@@ -145,6 +145,6 @@ end
     @test matched !== nothing
     ep, params = matched
     @test params.id == "7"
-    ep.on_message(Message("x"), nothing)
+    ep.on_message(WSMessage("x"), nothing)
     @test seen[] == "second"
 end

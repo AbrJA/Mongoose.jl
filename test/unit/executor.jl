@@ -1,13 +1,15 @@
 # Typed jobs are defined before executor startup so workers spawned at a
 # later world age can invoke them on Julia 1.10 LTS (closures defined after
 # start! require dev_world=true / invokelatest).
+import Mongoose: submit!, stop!, haspending, drain!
+
 struct _SleepJob <: Mongoose.Kernel.AbstractJob end
 (::_SleepJob)() = sleep(5.0)
 
 struct _ReplyJob <: Mongoose.Kernel.AbstractJob
     id::Int
 end
-(j::_ReplyJob)() = Mongoose.Kernel.WSMessageReply(j.id, Message("x"))
+(j::_ReplyJob)() = Mongoose.Kernel.WSMessageReply(j.id, WSMessage("x"))
 
 @testset "Executor contract" begin
     # SyncExecutor runs jobs inline and reports acceptance like every executor.
@@ -31,9 +33,9 @@ end
     @test submit!(fe, () -> "first") == true
     @test haspending(fe)
 
-    # run! executes inline in submission order and clears the queue.
+    # drain! executes inline in submission order and clears the queue.
     submit!(fe, () -> string("x", 2))
-    @test run!(fe) == Any["first", "x2"]
+    @test drain!(fe) == Any["first", "x2"]
     @test !haspending(fe)
     @test fe.results == Any["first", "x2"]
 
@@ -43,7 +45,7 @@ end
     for i in 1:3
         submit!(fe2, () -> (push!(order, "job$i"); i))
     end
-    @test run!(fe2) == Any[1, 2, 3]
+    @test drain!(fe2) == Any[1, 2, 3]
     @test order == ["job1", "job2", "job3"]
 
     # stop! clears queued work.
@@ -57,7 +59,7 @@ end
     (::_FakeJob)() = 7
     fe4 = FakeExecutor()
     @test submit!(fe4, _FakeJob()) === true
-    @test run!(fe4) == Any[7]
+    @test drain!(fe4) == Any[7]
 end
 
 
@@ -86,7 +88,7 @@ end
 
 @testset "AsyncExecutor reply offer is non-blocking" begin
     exec = AsyncExecutor(1, 1)                      # no workers: fully deterministic
-    reply = Mongoose.Kernel.WSMessageReply(1, Message("x"))
+    reply = Mongoose.Kernel.WSMessageReply(1, WSMessage("x"))
     @test Mongoose._offer_reply!(exec, reply) === true
     @test Mongoose._offer_reply!(exec, reply) === false   # full → caller drops
     @test Mongoose._ring_try_take!(exec.replies) === reply
@@ -136,7 +138,7 @@ end
     exec = AsyncExecutor(1, 4; dev_world=true)
     start!(exec, nothing)
     @eval _mongoose_dev_world_probe() = 123
-    submit!(exec, () -> Mongoose.Kernel.WSMessageReply(_mongoose_dev_world_probe(), Message("d")))
+    submit!(exec, () -> Mongoose.Kernel.WSMessageReply(_mongoose_dev_world_probe(), WSMessage("d")))
     reply = Mongoose._ring_take!(exec.replies)
     @test reply.id == 123
     stop!(exec)

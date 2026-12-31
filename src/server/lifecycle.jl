@@ -81,7 +81,7 @@ function shutdown!(server::AbstractServer)
 
     _run_stop_hooks(server.context.registries.hooks_stop, server)
 
-    drain!(server)
+    drain_server!(server)
     _stop_executor(server.executor, server.config.drain_timeout_ms / 1000.0)
     drain_bg_tasks!(server)
     stop_event_loop!(server)
@@ -152,7 +152,7 @@ function stop_event_loop!(server::AbstractServer)
     server.runtime.master = nothing
 end
 
-function drain!(server::AbstractServer)
+function drain_server!(server::AbstractServer)
     deadline = time() + server.config.drain_timeout_ms / 1000.0
     while time() < deadline
         haspending(server) || break

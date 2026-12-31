@@ -1,11 +1,11 @@
-@testset "Message type" begin
+@testset "WSMessage type" begin
     @testset "String message" begin
-        m = Message("hello")
+        m = WSMessage("hello")
         @test m.data == "hello"
     end
 
     @testset "Binary message" begin
-        m = Message(UInt8[1, 2, 3])
+        m = WSMessage(UInt8[1, 2, 3])
         @test m.data == UInt8[1, 2, 3]
     end
 end
@@ -26,18 +26,18 @@ end
 @testset "ws! positional handler" begin
     # Router, server, and group all accept the HTTP-DSL handler placement.
     r = Router()
-    ws!(r, "/ws", (m, client) -> Message("pong"))
+    ws!(r, "/ws", (m, client) -> WSMessage("pong"))
     @test Mongoose.getwsendpoint(r, "/ws") !== nothing
 
     ws!(r, "/w2", (m, client) -> nothing; allowed_origins=("https://a.test",))
     @test Mongoose.getwsendpoint(r, "/w2").allowed_origins == ["https://a.test"]
 
     app = App()
-    @test ws!(app, "/ws", (m, client) -> Message("pong")) === app
+    @test ws!(app, "/ws", (m, client) -> WSMessage("pong")) === app
     @test Mongoose.getwsendpoint(app.router, "/ws") !== nothing
 
     g = group("/g")
-    ws!(g, "/ws", (m, client) -> Message("pong"))
+    ws!(g, "/ws", (m, client) -> WSMessage("pong"))
     @test length(g.ws_routes) == 1
     mount!(app, g)
     @test Mongoose.getwsendpoint(app.router, "/g/ws") !== nothing
@@ -80,7 +80,7 @@ end
 end
 
 @testset "Typed WS endpoints" begin
-    g = msg -> Message("x")
+    g = msg -> WSMessage("x")
     we = Mongoose.WSEndpoint(on_message=g)
     @test we isa Mongoose.WSEndpoint{typeof(g),Nothing,Nothing}
     @test we.on_message === g

@@ -48,7 +48,7 @@
     end
 
     @testset "Static middleware composition via App(middleware=…)" begin
-        s = App(middleware=(cors(origins="*"), security()))
+        s = App(middleware=(cors(origins="*"), securityheaders()))
         route!(s, :get, "/") do req; text("ok") end
         @test length(s.context.middlewares) == 2
 
