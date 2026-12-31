@@ -10,7 +10,7 @@ All notable changes to Mongoose.jl are documented here. The format is based on
 > gates: main suite, wire-level acceptance suite, Aqua + JET baseline, and a
 > green docs build.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-31
 
 ### Added
 - `hasquery(req)` predicate; `query`/`parsequery` skip query parsing when the
