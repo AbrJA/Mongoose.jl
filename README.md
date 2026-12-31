@@ -184,11 +184,16 @@ parsejson(req)             # JSON object (AbstractDict) / array/...
 parseform(req)             # urlencoded body → Dict
 parsemultipart(req)        # multipart body → Dict/MultipartFile
 parsemultipart_parts(req)  # ordered parts Vector{Pair}, duplicates preserved
+parsemultipart_each(req) do name, value ... end
+parsemultipart_file(req)   # first uploaded "file" (or nothing)
 parsecookies(req)          # Cookie header → Dict
+hasquery(req)              # whether query params exist (no parsing)
 parsequery(req)            # whole query Dict (query(req, k) for typed lookups)
 validate(req, CreateUser)  # parse + coerce + validate into a struct
 query(req, "page", 1)      # typed query param with default
 header(req, "authorization")
+mediatype(req)             # lowercase Content-Type media type (nothing if absent)
+ismediatype(req, "application/json")
 context(req)               # per-request Dict{Symbol,Any}
 ```
 
@@ -306,8 +311,12 @@ app = App(4;                         # N = worker pool; App() = sync inline
 )
 ```
 
-Run async with `julia -t N`; for CPU-bound handlers start with
-`App(max(1, Threads.nthreads() - 1))` to leave headroom for the poll loop.
+Run async with `julia -t N`. The Mongoose poll loop occupies its caller's
+thread, so for CPU-bound handlers start with
+`App(max(1, Threads.nthreads() - 1))` to leave headroom; for mostly waiting
+I/O, `App(N)` or modest oversubscription can keep more requests in flight.
+Measure both on the target CPU allocation and watch the executor gauges in
+`metrics()`.
 
 Units are explicit in every name: `_ms` for timeouts, `_seconds` for protocol
 durations, `_bytes` for sizes. Optional headers/features are disabled with

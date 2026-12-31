@@ -12,6 +12,18 @@ All notable changes to Mongoose.jl are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+- `hasquery(req)` predicate; `query`/`parsequery` skip query parsing when the
+  request has no query string, and boolean query parsing is allocation-free.
+- `mediatype(req|value)` and `ismediatype(req|value, expected)`: case-insensitive,
+  OWS-tolerant, allocation-free Content-Type media type helpers. `parseform`
+  now matches the exact media type (also accepting parameters/OWS) instead of
+  prefix matching.
+- `parsemultipart_each(f, req)` (do-block supported) and
+  `parsemultipart_file(req, name="file")` selective multipart APIs. Parsing
+  validates the full body before callbacks/returns and avoids materializing
+  unneeded text fields; `parsemultipart` fills its `Dict` directly.
+
 ## [0.6.0] - 2026-12-29
 
 ### Added

@@ -213,6 +213,20 @@ app = App(4; router=router, max_body_bytes=10_000_000)  # 10MB limit
 start!(app; port=8080)
 ```
 
+For the common single-file field, `parsemultipart_file(req, name)` returns the
+first matching `MultipartFile` (with a zero-copy `data` view) or `nothing`.
+`parsemultipart_each(f, req)` iterates parts via callback (do-block supported)
+without building a `Vector{Pair}`; both validate the complete body before
+returning or invoking callbacks:
+
+```julia
+route!(router, :post, "/avatar", req -> begin
+    file = parsemultipart_file(req, "avatar")
+    file === nothing && throw(BadRequestError("avatar required"))
+    json((name = file.filename, size = length(file.data)))
+end)
+```
+
 ## Middleware Stack
 
 ```julia
