@@ -1,3 +1,5 @@
+import Mongoose: PipelineContext, process
+
 @testset "Metrics middleware" begin
     @testset "Exposes /metrics endpoint" begin
         s = App()
@@ -81,7 +83,7 @@ end
 
 @testset "counters for every method + +Inf histogram bucket" begin
     mw = metrics()
-    ctx = RequestContext(Router(); middlewares=(mw,))
+    ctx = PipelineContext(Router(); middlewares=(mw,))
     for m in (:post, :put, :delete, :patch, :options, :head, :brew)
         process(ctx, Request(m, "/x", Dict{String,String}(), Pair{String,String}[], ""))
     end

@@ -6,17 +6,17 @@
 
 # --- Parse WebSocket message from FFI ---
 
-function parse_ws_message(msg::MgWsMessage)::Message
+function parse_ws_message(msg::MgWsMessage)::WSMessage
     is_text = (msg.flags & 0x0F) == 1
     if msg.data.len > 0 && msg.data.buf != C_NULL
         if is_text
-            return Message(unsafe_string(msg.data.buf, msg.data.len))
+            return WSMessage(unsafe_string(msg.data.buf, msg.data.len))
         else
             data = unsafe_wrap(Vector{UInt8}, msg.data.buf, Int(msg.data.len); own=false)
-            return Message(copy(data))
+            return WSMessage(copy(data))
         end
     end
-    return is_text ? Message("") : Message(UInt8[])
+    return is_text ? WSMessage("") : WSMessage(UInt8[])
 end
 
 # --- Connection tracking ---
@@ -298,7 +298,7 @@ function on_ws_control(server::AbstractServer, conn::MgConnection, ev_data::Ptr{
     return nothing
 end
 
-# --- WS Message ---
+# --- WS Messages ---
 
 function on_ws_message(server::AbstractServer, conn::MgConnection, ev_data::Ptr{Cvoid})
     msg = MgWsMessage(ev_data)
@@ -358,7 +358,7 @@ struct _WSOrderedJob{S,T} <: Kernel.AbstractJob
 end
 
 @inline function (j::_WSOrderedJob)()
-    msg::Union{Nothing,Message} = nothing
+    msg::Union{Nothing,WSMessage} = nothing
     try
         r = invoke_ws(j.server, j.tagged)
         if r isa Kernel.WSMessageReply
@@ -522,7 +522,7 @@ function _broadcastws(server::AbstractServer, exec::AsyncExecutor,
         unlock(server.runtime.ws.lock)
     end
     ids === nothing && return nothing
-    frame = Message(String(data))
+    frame = WSMessage(String(data))
     for id in ids
         reply = Kernel.WSMessageReply(id, frame)
         # Non-blocking: a full reply queue drops the frame for that client
@@ -536,7 +536,7 @@ end
 """
     sendws(server, client::WSClient, data) → nothing
 
-Send one frame to a single WebSocket client (`Message`, `String`, or
+Send one frame to a single WebSocket client (`WSMessage`, `String`, or
 `Vector{UInt8}`; `nothing` is a no-op). With an async executor the frame is
 routed through the reply queue like `broadcastws`, so it is safe to call from
 any task; with a sync executor it is written directly and must be called from
@@ -713,9 +713,9 @@ end
 invoke_ws(server::AbstractServer, request::Kernel.Tagged{Kernel.Intent}) =
     ws_message(server, server.router, request)
 
-tag_ws(id, res::Message)        = Kernel.WSMessageReply(id, res)
-tag_ws(id, res::String)         = tag_ws(id, Message(res))
-tag_ws(id, res::Vector{UInt8})  = tag_ws(id, Message(res))
+tag_ws(id, res::WSMessage)        = Kernel.WSMessageReply(id, res)
+tag_ws(id, res::String)         = tag_ws(id, WSMessage(res))
+tag_ws(id, res::Vector{UInt8})  = tag_ws(id, WSMessage(res))
 tag_ws(id, ::Nothing)           = nothing
 
 function call_ws_endpoint(endpoint::WSEndpoint, request::Kernel.Tagged{Kernel.Intent},

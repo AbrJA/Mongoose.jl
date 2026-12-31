@@ -52,7 +52,7 @@ end
 
     # Global ball then route-scoped middleware compose: g → route → handler.
     global_mw = _RecordMw("global", sink)
-    res = Mongoose.process(Mongoose.RequestContext(r; middlewares=[_RecordMw("global", sink)]),
+    res = Mongoose.process(Mongoose.PipelineContext(r; middlewares=[_RecordMw("global", sink)]),
         Request(:get, "/s", Dict{String,String}(), Pair{String,String}[], ""))
     @test res.status == 200
     @test sink == ["global", "route", "handler", "route:after", "global:after"]
@@ -70,7 +70,7 @@ end
     @test length(ep.middleware) == 1
     @test ep.middleware[1].label == "grp"
 
-    res = Mongoose.process(Mongoose.RequestContext(r),
+    res = Mongoose.process(Mongoose.PipelineContext(r),
         Request(:get, "/api/x", Dict{String,String}(), Pair{String,String}[], ""))
     @test res.status == 200
     @test sink == ["grp", "handler", "grp:after"]
@@ -89,7 +89,7 @@ end
     end
     @test app.context.middlewares[1] isa Mongoose.FunctionMiddleware
 
-    res = Mongoose.process(Mongoose.RequestContext(r; middlewares=app.context.middlewares),
+    res = Mongoose.process(Mongoose.PipelineContext(r; middlewares=app.context.middlewares),
         Request(:get, "/c", Dict{String,String}(), Pair{String,String}[], ""))
     @test res.status == 200
     @test hang == ["mw", "handler"]

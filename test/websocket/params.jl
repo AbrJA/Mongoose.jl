@@ -10,7 +10,7 @@ using Sockets
         closed = Ref{Any}(nothing)
         ws!(s, "/rooms/:id::Int";
             on_open = (req, client) -> (put!(opened, client.params); true),
-            on_message = (msg, client) -> Message("room=$(client.params.id):$(msg.data)"),
+            on_message = (msg, client) -> WSMessage("room=$(client.params.id):$(msg.data)"),
             on_close = client -> (closed[] = client.params))
         with_server(s) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/rooms/42") do ws
@@ -29,8 +29,8 @@ using Sockets
 
     @testset "dynamic Router: string + wildcard captures" begin
         s = App()
-        ws!(s, "/u/:name"; on_message=(msg, client) -> Message("hi $(client.params.name)"))
-        ws!(s, "/files/*rest"; on_message=(msg, client) -> Message("file $(client.params.rest)"))
+        ws!(s, "/u/:name"; on_message=(msg, client) -> WSMessage("hi $(client.params.name)"))
+        ws!(s, "/files/*rest"; on_message=(msg, client) -> WSMessage("file $(client.params.rest)"))
         with_server(s) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/u/ada") do ws
                 HTTP.WebSockets.send(ws, "x")
@@ -46,10 +46,10 @@ using Sockets
     @testset "StaticRouter: typed params via @routes" begin
         closed = Channel{Any}(1)
         router = @routes begin
-            ws("/rooms/:id::Int", (msg, client) -> Message("static room=$(client.params.id)");
+            ws("/rooms/:id::Int", (msg, client) -> WSMessage("static room=$(client.params.id)");
                on_open = (req, client) -> true,
                on_close = client -> put!(closed, client.params))
-            ws("/files/*rest", (msg, client) -> Message("static file $(client.params.rest)"))
+            ws("/files/*rest", (msg, client) -> WSMessage("static file $(client.params.rest)"))
         end
         app = App(router=router)
         with_server(app) do port
@@ -69,7 +69,7 @@ using Sockets
 
     @testset "unparseable capture falls through to HTTP (404)" begin
         s = App()
-        ws!(s, "/rooms/:id::Int"; on_message=(msg, client) -> Message("n"))
+        ws!(s, "/rooms/:id::Int"; on_message=(msg, client) -> WSMessage("n"))
         with_server(s) do port
             r = HTTP.get("http://127.0.0.1:$port/rooms/abc"; status_exception=false)
             @test r.status == 404
@@ -78,8 +78,8 @@ using Sockets
 
     @testset "exact routes win over patterns" begin
         s = App()
-        ws!(s, "/rooms/:id::Int"; on_message=(msg, client) -> Message("param"))
-        ws!(s, "/rooms/new"; on_message=(msg, client) -> Message("exact"))
+        ws!(s, "/rooms/:id::Int"; on_message=(msg, client) -> WSMessage("param"))
+        ws!(s, "/rooms/new"; on_message=(msg, client) -> WSMessage("exact"))
         with_server(s) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/rooms/new") do ws
                 HTTP.WebSockets.send(ws, "x")
@@ -90,7 +90,7 @@ using Sockets
 
     @testset "broadcastws to a concrete parametric uri" begin
         s = App(2)
-        ws!(s, "/rooms/:id::Int"; on_message=(msg, client) -> Message("ack"))
+        ws!(s, "/rooms/:id::Int"; on_message=(msg, client) -> WSMessage("ack"))
         with_server(s) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/rooms/5") do ws
                 sleep(0.4)
@@ -103,12 +103,12 @@ end
 
 @testset "param edge cases" begin
     s = App()
-    ws!(s, "/rooms/:id::Int"; on_message=(msg, client) -> Message("room=$(client.params.id)"))
-    ws!(s, "/u/:name"; on_message=(msg, client) -> Message("hi $(client.params.name)"))
-    ws!(s, "/files/*rest"; on_message=(msg, client) -> Message("file[$(client.params.rest)]"))
-    ws!(s, "/pair/:a/:b"; on_message=(msg, client) -> Message("$(client.params.a)-$(client.params.b)"))
-    ws!(s, "/n/:v::Float64"; on_message=(msg, client) -> Message("v=$(client.params.v)"))
-    ws!(s, "/b/:v::Bool"; on_message=(msg, client) -> Message("b=$(client.params.v)"))
+    ws!(s, "/rooms/:id::Int"; on_message=(msg, client) -> WSMessage("room=$(client.params.id)"))
+    ws!(s, "/u/:name"; on_message=(msg, client) -> WSMessage("hi $(client.params.name)"))
+    ws!(s, "/files/*rest"; on_message=(msg, client) -> WSMessage("file[$(client.params.rest)]"))
+    ws!(s, "/pair/:a/:b"; on_message=(msg, client) -> WSMessage("$(client.params.a)-$(client.params.b)"))
+    ws!(s, "/n/:v::Float64"; on_message=(msg, client) -> WSMessage("v=$(client.params.v)"))
+    ws!(s, "/b/:v::Bool"; on_message=(msg, client) -> WSMessage("b=$(client.params.v)"))
     with_server(s) do port
         # Query strings are stripped before matching.
         HTTP.WebSockets.open("ws://127.0.0.1:$port/rooms/7?x=1") do ws

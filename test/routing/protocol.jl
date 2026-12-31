@@ -1,3 +1,5 @@
+import Mongoose: AbstractRouter
+
 @testset "Router protocol (contract-by-fallback)" begin
     struct _FallbackRouter <: AbstractRouter end
 

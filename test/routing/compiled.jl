@@ -1,15 +1,15 @@
 # Compiled dispatch: parity with generic dispatch + freeze!/getterminal codegen contract.
 
 import Mongoose: AbstractMiddleware, matchroute, freeze!, process,
-    getterminal, isfrozen, RouteError, RequestContext
+    getterminal, isfrozen, RouteError, PipelineContext
 
 mkreq(method, path) = Request(method, path, Dict{String,String}(),
     Pair{String,String}[], "")
 
-# Seam helper: build a RequestContext over a router for these tests (empty
+# Seam helper: build a PipelineContext over a router for these tests (empty
 # error pages by default; middleware/services overridable).
 mkctx(r; mws=AbstractMiddleware[], errs=ERRORS, svcs=NamedTuple()) =
-    RequestContext(r; middlewares=mws, errors=errs, services=svcs)
+    PipelineContext(r; middlewares=mws, errors=errs, services=svcs)
 
 # --- Registry of routes and probe requests (mirror routers) ---
 
@@ -265,7 +265,7 @@ end
     route!(r, :get, "/users/:id::Int", (req, id) -> text("u$id");
            middleware=((req, next) -> next(),))
     freeze!(r)
-    ctx = RequestContext(r)
+    ctx = PipelineContext(r)
     res = process(ctx, Request(:get, "/users/7", Dict{String,String}(), Pair{String,String}[], ""))
     @test res.status == 200
     @test String(res.body) == "u7"

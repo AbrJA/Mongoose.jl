@@ -54,7 +54,7 @@ function buildapp(; token::String="test-token", workers::Integer=2)
         parts = parsemultipart(req)
         file = get(parts, "file", nothing)::Union{MultipartFile,Nothing}
         file === nothing && return json(Dict("error" => "no file"); status=400)
-        json(Dict("name" => file.name, "filename" => file.filename,
+        json(Dict("name" => file.field, "filename" => file.filename,
                   "content_type" => file.content_type,
                   "bytes" => length(file.data),
                   "head" => String(file.data[1:min(8, end)])))
@@ -117,14 +117,14 @@ function buildapp(; token::String="test-token", workers::Integer=2)
 
     # --- WebSocket echo (text + binary) ---
     ws!(router, "/ws";
-        on_message = (msg, client) -> Message(msg.data),
+        on_message = (msg, client) -> WSMessage(msg.data),
         allowed_origins=["http://127.0.0.1", "http://localhost"])
 
     # --- Compose the app ---
     app = App(workers; router=freeze!(router), services=(version="0.5.0-acceptance", db="memory"))
 
     # Middleware stack (global).
-    app = use(app, security())
+    app = use(app, securityheaders())
     app = use(app, health())
     app = use(app, metrics())
     app = use(app, cors(origins="*"))
@@ -146,7 +146,7 @@ function buildapp(; token::String="test-token", workers::Integer=2)
     end
 
     # Static dashboard (HTML/JS) — routes take precedence over static files.
-    serve!(app, joinpath(@__DIR__, "dashboard"); uri_prefix="/")
+    assets!(app, joinpath(@__DIR__, "dashboard"); prefix="/")
 
     return app
 end

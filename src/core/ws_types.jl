@@ -35,17 +35,17 @@ mutable struct WSConn
             cached_endpoint, cached_params)
 end
 
-# --- Message ---
+# --- WSMessage ---
 
 """
-    Message — one WebSocket frame.
+    WSMessage — one WebSocket frame.
 
     `data` is either the UTF-8 text of a text frame or the raw bytes of a
-    binary frame. WebSocket handlers receive a `Message` plus a
-    [`WSClient`](@ref) handle, and may return a `Message` to reply (or
+    binary frame. WebSocket handlers receive a `WSMessage` plus a
+    [`WSClient`](@ref) handle, and may return a `WSMessage` to reply (or
     `nothing` for no reply).
 """
-struct Message
+struct WSMessage
     data::Union{String,Vector{UInt8}}
 end
 
@@ -69,7 +69,7 @@ end
     ```julia
     ws!(app, "/chat";
         on_open    = (req, client) -> (client.state[:joined] = time(); true),
-        on_message = (msg, client) -> Message("echo: \$(msg.data)"),
+        on_message = (msg, client) -> WSMessage("echo: \$(msg.data)"),
         on_close   = client -> audit(client.uri, client.state))
     ```
 
@@ -90,7 +90,7 @@ end
 # --- Intent (internal: received WS message + source connection) ---
 
 struct Intent
-    body::Message
+    body::WSMessage
     uri::String
     conn::WSConn
 end
@@ -122,13 +122,13 @@ end
 """
     WSOrderedReply — completion marker for one ordered WS message job.
 
-    Carries the handler's optional reply `Message` (or `nothing`) so the poll
+    Carries the handler's optional reply `WSMessage` (or `nothing`) so the poll
     thread sends the reply and only then releases the next queued message for
     the same connection.
 """
 struct WSOrderedReply
     id::Int
-    reply::Union{Nothing,Message}
+    reply::Union{Nothing,WSMessage}
 end
 
 """
@@ -139,7 +139,7 @@ end
 """
 struct WSMessageReply
     id::Int
-    message::Message
+    message::WSMessage
 end
 
 """

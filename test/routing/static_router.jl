@@ -97,7 +97,7 @@
     @testset "Route-scoped middleware" begin
         router = @routes begin
             get("/open", req -> text("open"))
-            get("/closed", req -> text("closed"); middleware = (security(),))
+            get("/closed", req -> text("closed"); middleware = (securityheaders(),))
         end
         client = FakeTransport(App(router = router))
         @test get(client(:get, "/open").headers, "x-content-type-options", "") == ""
@@ -108,7 +108,7 @@
         router = @routes begin
             get("/x", req -> text("x"))
         end
-        app = use(App(router = router), security())
+        app = use(App(router = router), securityheaders())
         client = FakeTransport(app)
         @test get(client(:get, "/missing").headers, "x-content-type-options", "") == "nosniff"
         @test get(client(:put, "/x").headers, "x-content-type-options", "") == "nosniff"
@@ -167,7 +167,7 @@
             group("/api"; middleware=(cors(origins="*"),)) do api
                 get("/items", req -> text("items"))
                 get("/scoped", req -> text("scoped"); middleware=(etag(),))
-                group("/admin"; middleware=(security(),)) do admin
+                group("/admin"; middleware=(securityheaders(),)) do admin
                     get("/x", req -> text("admin"))
                 end
             end
@@ -199,10 +199,10 @@
         closed = Ref(false)
         router = @routes begin
             get("/hello", req -> text("hi"))
-            ws("/chat", (msg, client) -> Message("Echo: $(msg.data)");
+            ws("/chat", (msg, client) -> WSMessage("Echo: $(msg.data)");
                on_open = (req, client) -> (opened[] = true; true),
                on_close = client -> (closed[] = true))
-            ws("/gated", (msg, client) -> Message("gated"); allowed_origins = ["http://localhost"])
+            ws("/gated", (msg, client) -> WSMessage("gated"); allowed_origins = ["http://localhost"])
         end
         @test Mongoose.haswsroutes(router)
         @test length(router) == 1
@@ -232,7 +232,7 @@
 
     @testset "Static WebSocket routes (async executor)" begin
         router = @routes begin
-            ws("/chat", (msg, client) -> Message("Got: $(msg.data)"))
+            ws("/chat", (msg, client) -> WSMessage("Got: $(msg.data)"))
         end
         with_server(App(2; router = router)) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/chat") do ws
@@ -335,8 +335,8 @@ end
 @testset "static WS dispatch walks past non-matching routes" begin
     closed = Ref(false)
     router = @routes begin
-        ws("/a", (msg, client) -> Message("a"))
-        ws("/b", (msg, client) -> Message("b"); on_close = client -> (closed[] = true))
+        ws("/a", (msg, client) -> WSMessage("a"))
+        ws("/b", (msg, client) -> WSMessage("b"); on_close = client -> (closed[] = true))
     end
     app = App(router=router)
     with_server(app) do port

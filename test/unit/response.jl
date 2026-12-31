@@ -270,14 +270,14 @@ end
     end
 end
 
-@testset "Message type" begin
+@testset "WSMessage type" begin
     @testset "String message" begin
-        m = Message("hello")
+        m = WSMessage("hello")
         @test m.data == "hello"
     end
 
     @testset "Binary message" begin
-        m = Message(UInt8[1, 2, 3])
+        m = WSMessage(UInt8[1, 2, 3])
         @test m.data == UInt8[1, 2, 3]
     end
 end

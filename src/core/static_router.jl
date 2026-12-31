@@ -346,25 +346,25 @@ end
 @inline _handler_terminal(f::F, params::Tuple) where {F} = req -> f(req, params...)
 
 # @noinline is load-bearing: inlining the pipeline per route explodes compile memory.
-Base.@noinline function _invoke_static(route::StaticRoute, ctx::RequestContext, req::Request, params)
+Base.@noinline function _invoke_static(route::StaticRoute, ctx::PipelineContext, req::Request, params)
     terminal = _handler_terminal(route.handler, params)
     return format_response(runpipeline(ctx.middlewares, route.middleware, req, terminal))
 end
 
-@inline function _fallback_static(ctx::RequestContext, req::Request, mask::UInt8)
+@inline function _fallback_static(ctx::PipelineContext, req::Request, mask::UInt8)
     terminal = mask == 0x00 ? NotFoundTerminal() : MethodNotAllowedTerminal(mask)
     return format_response(runpipeline(ctx.middlewares, (), req, terminal))
 end
 
-@inline function _bad_params_static(ctx::RequestContext, req::Request)
+@inline function _bad_params_static(ctx::PipelineContext, req::Request)
     return format_response(runpipeline(ctx.middlewares, (), req, BadParamsTerminal()))
 end
 
-@inline function _not_implemented_static(ctx::RequestContext, req::Request)
+@inline function _not_implemented_static(ctx::PipelineContext, req::Request)
     return format_response(runpipeline(ctx.middlewares, (), req, NotImplementedTerminal()))
 end
 
-function _dispatch_static(router::StaticRouter, ctx::RequestContext, req::Request)
+function _dispatch_static(router::StaticRouter, ctx::PipelineContext, req::Request)
     method = _match_method(req.method)
     method === :unknown && return _not_implemented_static(ctx, req)
     if method === :head
@@ -378,7 +378,7 @@ end
 # Explicit-HEAD pass (two-pass auto-HEAD): fixed path shadows patterns/wildcard;
 # otherwise the first matching HEAD route (including catch-all) wins. Returns
 # `nothing` when no explicit HEAD route matches so the GET dispatch runs.
-function _dispatch_static_explicit_head(router::StaticRouter, ctx::RequestContext, req::Request)
+function _dispatch_static_explicit_head(router::StaticRouter, ctx::PipelineContext, req::Request)
     clean = stripquery(req.uri)
     parts = _parts_for(Val(_has_patterns(router.routes)), clean)
     k = (route, params) -> _invoke_static(route, ctx, req, params)
@@ -393,7 +393,7 @@ function _dispatch_static_explicit_head(router::StaticRouter, ctx::RequestContex
     return res
 end
 
-function _dispatch_static_for(router::StaticRouter, ctx::RequestContext, req::Request,
+function _dispatch_static_for(router::StaticRouter, ctx::PipelineContext, req::Request,
                               method::Symbol)
     clean = stripquery(req.uri)
     parts = _parts_for(Val(_has_patterns(router.routes)), clean)
@@ -490,7 +490,7 @@ end
 
 # --- Trim-safe process specialization (CPS dispatch, no RouteResult union) ---
 
-@inline _dispatch(ctx::RequestContext{<:StaticRouter}, request::Request) =
+@inline _dispatch(ctx::PipelineContext{<:StaticRouter}, request::Request) =
     _dispatch_static(ctx.router, ctx, request)
 
 # --- @routes macro ---
@@ -651,7 +651,7 @@ end
         get("/users/:id::Int", (req, id) -> json((id = id,)))
         get("/files/*path", (req, path) -> text(path))
         post("/echo", req -> text(body(req)); middleware=(cors(),))
-        ws("/chat", (msg, client) -> Message("Echo: \$(msg.data)"))
+        ws("/chat", (msg, client) -> WSMessage("Echo: \$(msg.data)"))
 
         group("/api"; middleware=(bearer(token),)) do api
             get("/items", list_items)

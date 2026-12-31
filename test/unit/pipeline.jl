@@ -4,7 +4,7 @@
     route!(r, :get, "/users/:id::Int", (req, id) -> text("user $id"))
 
     req = Request(:get, "/hi", Dict{String,String}(), Pair{String,String}[], "")
-    ctx = Mongoose.RequestContext(r)
+    ctx = Mongoose.PipelineContext(r)
     res = Mongoose.process(ctx, req)
     @test res.body == "hello"
 
@@ -18,7 +18,7 @@
     eh = (Mongoose.Kernel.ErrorPage(404, req -> Response(404, Pair{String,String}[], "custom 404")),)
     svcs = (db="pool",)
     mws = Mongoose.AbstractMiddleware[logger(threshold_ms=0, output=devnull)]
-    ctx2 = Mongoose.RequestContext(r; middlewares=mws, errors=errs, error_handlers=eh, services=svcs)
+    ctx2 = Mongoose.PipelineContext(r; middlewares=mws, errors=errs, error_handlers=eh, services=svcs)
     res3 = Mongoose.process(ctx2,
         Request(:get, "/nope", Dict{String,String}(), Pair{String,String}[], ""))
     @test res3.status == 404
@@ -68,14 +68,14 @@ end
         rs = Dict{Int,Response}()
         mk(p) = Request(:get, p, Dict{String,String}(), Pair{String,String}[], "")
 
-        resp = Mongoose.process(Mongoose.RequestContext(r; errors=rs), mk("/raw"))
+        resp = Mongoose.process(Mongoose.PipelineContext(r; errors=rs), mk("/raw"))
         @test resp.status == 200 && String(resp.body) == "raw text"
         @test get(resp.headers, "content-type", "") == "text/plain; charset=utf-8"
 
-        resp = Mongoose.process(Mongoose.RequestContext(r; errors=rs), mk("/dict"))
+        resp = Mongoose.process(Mongoose.PipelineContext(r; errors=rs), mk("/dict"))
         @test resp.status == 200 && contains(String(resp.body), "\"k\":1")
 
-        resp = Mongoose.process(Mongoose.RequestContext(r; errors=rs), mk("/nil"))
+        resp = Mongoose.process(Mongoose.PipelineContext(r; errors=rs), mk("/nil"))
         @test resp.status == 204 && isempty(resp.body)
     end
 
@@ -86,9 +86,9 @@ end
             frozen && freeze!(r)
             rs = Dict{Int,Response}()
 
-            resp = Mongoose.process(Mongoose.RequestContext(r; errors=rs),
+            resp = Mongoose.process(Mongoose.PipelineContext(r; errors=rs),
                 Request(:head, "/dict", Dict{String,String}(), Pair{String,String}[], ""))
-            gresp = Mongoose.process(Mongoose.RequestContext(r; errors=rs),
+            gresp = Mongoose.process(Mongoose.PipelineContext(r; errors=rs),
                 Request(:get, "/dict", Dict{String,String}(), Pair{String,String}[], ""))
 
             # Auto-HEAD: the GET handler serves HEAD at the seam (the transport
@@ -107,7 +107,7 @@ end
         r = Router()
         route!(r, :head, "/ping", req -> text("pong"))
         rs = Dict{Int,Response}()
-        resp = Mongoose.process(Mongoose.RequestContext(r; errors=rs),
+        resp = Mongoose.process(Mongoose.PipelineContext(r; errors=rs),
             Request(:head, "/ping", Dict{String,String}(), Pair{String,String}[], ""))
         # The seam preserves what the handler returned; the transport strips
         # HEAD bodies before they reach the wire.

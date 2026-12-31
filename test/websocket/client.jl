@@ -10,7 +10,7 @@ using Sockets
             on_open = (req, client) -> (client.state[:n] = 0; true),
             on_message = (msg, client) -> begin
                 client.state[:n] += 1
-                Message("n=$(client.state[:n])")
+                WSMessage("n=$(client.state[:n])")
             end)
         with_server(s) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/ws/count") do wa
@@ -31,7 +31,7 @@ using Sockets
         opened = Channel{Int}(2)
         ws!(s, "/ws/id";
             on_open = (req, client) -> (put!(opened, client.id); true),
-            on_message = (msg, client) -> Message("id=$(client.id)"))
+            on_message = (msg, client) -> WSMessage("id=$(client.id)"))
         with_server(s) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/ws/id") do wa
                 HTTP.WebSockets.open("ws://127.0.0.1:$port/ws/id") do wb
@@ -49,7 +49,7 @@ using Sockets
     @testset "DI services via client.request" begin
         s = App()
         ws!(s, "/ws/di";
-            on_message = (msg, client) -> Message(service(client.request, Val(:db))))
+            on_message = (msg, client) -> WSMessage(service(client.request, Val(:db))))
         s = provide(s, (db="pool",))
         with_server(s) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/ws/di") do ws
@@ -64,7 +64,7 @@ using Sockets
         at_close = Ref{Any}(nothing)
         ws!(s, "/ws/close";
             on_open = (req, client) -> (client.state[:n] = 7; true),
-            on_message = (msg, client) -> Message("ok"),
+            on_message = (msg, client) -> WSMessage("ok"),
             on_close = client -> (at_close[] = (client.id, client.state[:n])))
         with_server(s) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/ws/close") do ws
@@ -84,7 +84,7 @@ using Sockets
         opened = Channel{WSClient}(2)
         ws!(s, "/ws/target";
             on_open = (req, client) -> (put!(opened, client); true),
-            on_message = (msg, client) -> Message("ack"))
+            on_message = (msg, client) -> WSMessage("ack"))
         with_server(s) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/ws/target") do wa
                 ca = take!(opened)
@@ -104,7 +104,7 @@ using Sockets
     @testset "sendws from a sync handler" begin
         s = App()
         ws!(s, "/ws/sync";
-            on_message = (msg, client) -> (sendws(s, client, "extra"); Message("ack")))
+            on_message = (msg, client) -> (sendws(s, client, "extra"); WSMessage("ack")))
         with_server(s) do port
             HTTP.WebSockets.open("ws://127.0.0.1:$port/ws/sync") do ws
                 HTTP.WebSockets.send(ws, "x")
@@ -117,7 +117,7 @@ using Sockets
     @testset "StaticRouter WS receives the client" begin
         opened = Ref{Any}(nothing)
         router = @routes begin
-            ws("/chat", (msg, client) -> Message("static: $(msg.data)");
+            ws("/chat", (msg, client) -> WSMessage("static: $(msg.data)");
                on_open = (req, client) -> (opened[] = client.id; true))
         end
         app = App(router=router)

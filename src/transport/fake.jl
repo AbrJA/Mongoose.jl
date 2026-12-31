@@ -32,7 +32,7 @@ Base.showerror(io::IO, e::StreamClosedError) = print(io, "StreamClosedError: ", 
     A `FakeTransport` really is a fake transport: it dispatches requests directly
     through the middleware pipeline and router (`process`), bypassing
     the C event loop entirely. It declares its capabilities via the ability
-    traits (`supportsws`, `supportstls`, `supportsstream`): no WebSocket,
+    traits (`supportsws`, `supportstls`, `supportsstreaming`): no WebSocket,
     no TLS, streaming supported. It can
     drive a full request cycle without a running server — including on systems
     where `Mongoose_jll` was never loaded.
@@ -72,7 +72,7 @@ FakeTransport(app::A) where {A<:AbstractServer} =
 
 supportsws(::FakeTransport) = false
 supportstls(::FakeTransport) = false
-supportsstream(::FakeTransport) = true
+supportsstreaming(::FakeTransport) = true
 
 # --- Owner-aware stream writer (replaces the old stateless StreamWriterBuffer) ---
 

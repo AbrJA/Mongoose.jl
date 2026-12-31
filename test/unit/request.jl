@@ -446,12 +446,12 @@ _mp_test_req(body::String, ct::String="multipart/form-data; boundary=B") =
             codeunits("\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"b.bin\"\r\n\r\n" *
                       "second\r\n--B--\r\n")))
         req = _mp_test_req(body)
-        parts = parsemultipart_parts(req)
+        parts = multipartparts(req)
         @test length(parts) == 3
         @test parts[1] == ("note" => "hello")
         @test parts[2].first == "file" && parts[2].second isa MultipartFile
         f = parts[2].second::MultipartFile
-        @test f.name == "file"
+        @test f.field == "file"
         @test f.filename == "a.bin"
         @test f.content_type == "application/octet-stream"
         @test f.data == allbytes
@@ -474,7 +474,7 @@ _mp_test_req(body::String, ct::String="multipart/form-data; boundary=B") =
             # no part Content-Type -> default; content contains boundary-like lines
             codeunits("Content-Disposition: FORM-DATA; filename=\"b.bin\"; name=\"file\"; extra=\"v\"\r\n\r\n" *
                       " --x-not-a-delimiter\r\nline\r\n--x--\r\n")))
-        parts = parsemultipart_parts(_mp_test_req(body, "multipart/form-data; boundary=x"))
+        parts = multipartparts(_mp_test_req(body, "multipart/form-data; boundary=x"))
         @test length(parts) == 2
         empty = parts[1].second::MultipartFile
         @test empty.filename == "empty.bin"
@@ -488,13 +488,13 @@ _mp_test_req(body::String, ct::String="multipart/form-data; boundary=B") =
         b2 = String(vcat(
             codeunits("--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"e\"\r\n\r\n"),
             codeunits("--B--")))
-        p2 = parsemultipart_parts(_mp_test_req(b2))
+        p2 = multipartparts(_mp_test_req(b2))
         @test length(p2) == 1
         @test isempty((p2[1].second::MultipartFile).data)
 
         # only unselected inputs -> no parts
         b3 = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\"\r\n\r\nx\r\n--B--\r\n"
-        @test isempty(parsemultipart_parts(_mp_test_req(b3)))
+        @test isempty(multipartparts(_mp_test_req(b3)))
     end
 
     @testset "Quoted boundaries, parameters, preamble and epilogue" begin
@@ -502,31 +502,31 @@ _mp_test_req(body::String, ct::String="multipart/form-data; boundary=B") =
                             ("BOUND", "multipart/form-data; boundary=\"BOUND\""),
                             ("a/b?c=d", "multipart/form-data; boundary=\"a/b?c=d\""))
             body = "--$bname\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--$bname--"
-            parts = parsemultipart_parts(_mp_test_req(body, ct))
+            parts = multipartparts(_mp_test_req(body, ct))
             @test parts == ["a" => "1"]
         end
         # media type and parameter names are case-insensitive
         body_ci = "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--B--\r\n"
-        @test parsemultipart_parts(_mp_test_req(body_ci,
+        @test multipartparts(_mp_test_req(body_ci,
             "Multipart/Form-Data; charset=utf-8; BOUNDARY=B")) == ["a" => "1"]
         # preamble before first delimiter and epilogue after close are ignored
         body = "preamble\r\n--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--B--\r\nepilogue"
-        @test parsemultipart_parts(_mp_test_req(body)) == ["a" => "v"]
+        @test multipartparts(_mp_test_req(body)) == ["a" => "v"]
         # transport padding after boundary line
         body = "--B  \t\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--B--  \r\n"
-        @test parsemultipart_parts(_mp_test_req(body)) == ["a" => "v"]
+        @test multipartparts(_mp_test_req(body)) == ["a" => "v"]
         # only closing delimiter -> syntactically valid, zero parts
-        @test isempty(parsemultipart_parts(_mp_test_req("--B--\r\n")))
+        @test isempty(multipartparts(_mp_test_req("--B--\r\n")))
         # escaped quote in filename
         body = "--B\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a\\\"b.txt\"\r\n\r\nx\r\n--B--\r\n"
-        f = first(parsemultipart_parts(_mp_test_req(body))).second::MultipartFile
+        f = first(multipartparts(_mp_test_req(body))).second::MultipartFile
         @test f.filename == "a\"b.txt"
     end
 
     @testset "Unsupported media types and invalid boundaries" begin
         for ct in ("", "application/json", "text/plain", "multipart/mixed",
                    "multipart/form-datax", "application/x-www-form-urlencoded")
-            @test_throws UnsupportedMediaTypeError parsemultipart_parts(_mp_test_req("--B--\r\n", ct))
+            @test_throws UnsupportedMediaTypeError multipartparts(_mp_test_req("--B--\r\n", ct))
         end
         for ct in ("multipart/form-data",
                    "multipart/form-data; boundary",
@@ -538,7 +538,7 @@ _mp_test_req(body::String, ct::String="multipart/form-data; boundary=B") =
                    "multipart/form-data; boundary=\"unterminated",
                    "multipart/form-data; boundary=" * repeat("a", 71),
                    "multipart/form-data; boundary=\"ends \"")
-            @test_throws BadRequestError parsemultipart_parts(_mp_test_req("--B--\r\n", ct))
+            @test_throws BadRequestError multipartparts(_mp_test_req("--B--\r\n", ct))
         end
     end
 
@@ -570,9 +570,9 @@ _mp_test_req(body::String, ct::String="multipart/form-data; boundary=B") =
         # last entry is actually valid (sanity for the helper); remove it
         pop!(bad)
         for body in bad
-            @test_throws BadRequestError parsemultipart_parts(_mp_test_req(body, ct))
+            @test_throws BadRequestError multipartparts(_mp_test_req(body, ct))
         end
-        @test parsemultipart_parts(_mp_test_req("--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--B--", ct)) == ["a" => "v"]
+        @test multipartparts(_mp_test_req("--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--B--", ct)) == ["a" => "v"]
     end
 
     @testset "_extract_boundary compatibility" begin
@@ -581,7 +581,7 @@ _mp_test_req(body::String, ct::String="multipart/form-data; boundary=B") =
         @test Mongoose.Kernel._extract_boundary("not a content type") == ""
     end
 
-    @testset "parsemultipart_each and parsemultipart_file" begin
+    @testset "eachmultipart and multipartfile" begin
         allbytes = UInt8[1, 2, 3, 4]
         body = String(vcat(
             codeunits("--B\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhello\r\n"),
@@ -592,42 +592,30 @@ _mp_test_req(body::String, ct::String="multipart/form-data; boundary=B") =
                       "second\r\n--B--\r\n")))
         req = _mp_test_req(body)
 
-        names = String[]
-        values = Any[]
-        parsemultipart_each(req) do name, value
-            push!(names, name)
-            push!(values, value)
-        end
-        @test names == ["note", "file", "file"]
-        @test values[1] == "hello"
-        @test (values[2]::MultipartFile).filename == "a.bin"
-        @test (values[3]::MultipartFile).filename == "b.bin"
+        collected = collect(eachmultipart(req))
+        @test first.(collected) == ["note", "file", "file"]
+        @test collected[1][2] == "hello"
+        @test (collected[2][2]::MultipartFile).filename == "a.bin"
+        @test (collected[3][2]::MultipartFile).filename == "b.bin"
 
-        explicit_names = String[]
-        parsemultipart_each(req, (name, value) -> push!(explicit_names, name))
-        @test explicit_names == ["note", "file", "file"]
-
-        f = parsemultipart_file(req)
+        f = multipartfile(req)
         @test f isa MultipartFile
+        @test f.field == "file"
         @test f.filename == "a.bin"
         @test f.content_type == "application/octet-stream"
         @test f.data isa SubArray
         @test f.data == allbytes
-        @test parsemultipart_file(_mp_test_req(
+        @test multipartfile(_mp_test_req(
             "--B\r\nContent-Disposition: form-data; name=\"custom\"; filename=\"c.txt\"\r\n\r\nx\r\n--B--\r\n"),
             "custom") isa MultipartFile
-        @test parsemultipart_file(req, "missing") === nothing
-        @test parsemultipart_file(req, "note") === nothing
-        @test parsemultipart_file(_mp_test_req(
+        @test multipartfile(req, "missing") === nothing
+        @test multipartfile(req, "note") === nothing
+        @test multipartfile(_mp_test_req(
             "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\"\r\n\r\na\r\n--B--\r\n")) === nothing
 
-        called = Ref(0)
         bad = "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n"
-        @test_throws BadRequestError parsemultipart_each(_mp_test_req(bad)) do name, value
-            called[] += 1
-        end
-        @test called[] == 0
-        @test_throws BadRequestError parsemultipart_file(_mp_test_req(
+        @test_throws BadRequestError eachmultipart(_mp_test_req(bad))
+        @test_throws BadRequestError multipartfile(_mp_test_req(
             "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\ndata\r\n--B\r\n" *
             "Malformed"))
     end

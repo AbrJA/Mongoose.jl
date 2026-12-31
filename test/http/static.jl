@@ -12,7 +12,7 @@
         @testset "Serves HTML file" begin
             s = App()
             route!(s, :get, "/api") do req; text("api") end
-            serve!(s, dir)
+            assets!(s, dir)
 
             with_server(s) do port
                 resp = HTTP.get("http://127.0.0.1:$port/index.html"; status_exception=false)
@@ -23,7 +23,7 @@
 
         @testset "Serves CSS file" begin
             s = App()
-            serve!(s, dir)
+            assets!(s, dir)
 
             with_server(s) do port
                 resp = HTTP.get("http://127.0.0.1:$port/style.css"; status_exception=false)
@@ -34,7 +34,7 @@
 
         @testset "Serves JS file" begin
             s = App()
-            serve!(s, dir)
+            assets!(s, dir)
 
             with_server(s) do port
                 resp = HTTP.get("http://127.0.0.1:$port/app.js"; status_exception=false)
@@ -45,7 +45,7 @@
 
         @testset "Serves nested files" begin
             s = App()
-            serve!(s, dir)
+            assets!(s, dir)
 
             with_server(s) do port
                 resp = HTTP.get("http://127.0.0.1:$port/sub/nested.html"; status_exception=false)
@@ -56,7 +56,7 @@
 
         @testset "Returns 404 for missing file" begin
             s = App()
-            serve!(s, dir)
+            assets!(s, dir)
 
             with_server(s) do port
                 resp = HTTP.get("http://127.0.0.1:$port/nonexistent.txt"; status_exception=false)
@@ -67,7 +67,7 @@
         @testset "API routes coexist with static files" begin
             s = App()
             route!(s, :get, "/api/data") do req; json("""{"api":true}""") end
-            serve!(s, dir)
+            assets!(s, dir)
 
             with_server(s) do port
                 resp = HTTP.get("http://127.0.0.1:$port/api/data"; status_exception=false)
@@ -80,9 +80,9 @@
             end
         end
 
-        @testset "serve! with custom prefix" begin
+        @testset "assets! with custom prefix" begin
             s = App()
-            serve!(s, dir; uri_prefix="/static")
+            assets!(s, dir; prefix="/static")
 
             with_server(s) do port
                 resp = HTTP.get("http://127.0.0.1:$port/static/index.html"; status_exception=false)
@@ -93,10 +93,10 @@
     end
 end
 
-@testset "serve! validation" begin
-    @test_throws ArgumentError serve!(App(), "/nonexistent/path/xyz")
+@testset "assets! validation" begin
+    @test_throws ArgumentError assets!(App(), "/nonexistent/path/xyz")
     # The old 3-arg (prefix, dir) ordering is gone: the prefix is keyword-only.
-    @test_throws MethodError serve!(App(), "/static", "/tmp")
+    @test_throws MethodError assets!(App(), "/static", "/tmp")
 end
 
 @testset "Binary file serving" begin
@@ -105,7 +105,7 @@ end
         write(joinpath(dir, "image.png"), binary_data)
 
         s = App()
-        serve!(s, dir)
+        assets!(s, dir)
 
         with_server(s) do port
             resp = HTTP.get("http://127.0.0.1:$port/image.png"; status_exception=false)
@@ -126,7 +126,7 @@ end
         write(joinpath(dir, "sub", "ok.txt"), "OK")
 
         s = App()
-        serve!(s, dir)
+        assets!(s, dir)
         with_server(s) do port
             base = "http://127.0.0.1:$port"
             @test HTTP.get("$base/index.html"; status_exception=false, retry=false).status == 200

@@ -6,12 +6,14 @@
     MultipartFile{V<:AbstractVector{UInt8}} — Represents a file uploaded via
     multipart/form-data.
 
+    Fields: `field` is the form field name, `filename` the client-supplied
+    filename, `content_type` the part MIME type, and `data` the file bytes.
     `data` is typically a zero-copy view (`SubArray`) into the request body
     rather than a copied `Vector{UInt8}`; use `Vector(file.data)` when an owned
     mutable buffer is required.
 """
 struct MultipartFile{V<:AbstractVector{UInt8}}
-    name::String           # Form field name
+    field::String          # Form field name
     filename::String       # Original filename
     content_type::String   # MIME type
     data::V                # File content (often a view into req.body)
@@ -26,7 +28,7 @@ Base.show(io::IO, f::MultipartFile) =
 Parse a `multipart/form-data` request body using the strict byte-level parser.
 Returns a `Dict` where text fields map to `String` values and uploaded files
 map to [`MultipartFile`](@ref) objects. Duplicate field names collapse into the
-last part (use [`parsemultipart_parts`](@ref) to preserve order and duplicates).
+last part (use [`multipartparts`](@ref) to preserve order and duplicates).
 
 Parts with an empty `filename=""` (unselected file inputs) are ignored.
 Throws `UnsupportedMediaTypeError` (415) when `Content-Type` is missing or not
@@ -52,7 +54,7 @@ function parsemultipart(req::Request)::Dict{String,Union{String,MultipartFile}}
 end
 
 """
-    parsemultipart_parts(req) → Vector{Pair{String, Union{String, MultipartFile}}}
+    multipartparts(req) → Vector{Pair{String, Union{String, MultipartFile}}}
 
 Parse a `multipart/form-data` request body preserving part order and duplicate
 field names. Text fields are `String` values; uploaded files (non-empty
@@ -70,14 +72,14 @@ boundary, truncated headers/parts, missing closing delimiter) throws
 # Example
 ```julia
 route!(app, :post, "/upload") do req
-    parts = parsemultipart_parts(req)
+    parts = multipartparts(req)
     files = [v for (k, v) in parts if k == "file" && v isa MultipartFile]
     length(files) == 1 || throw(BadRequestError("exactly one file required"))
     json((bytes = length(files[1].data),))
 end
 ```
 """
-function parsemultipart_parts(req::Request)::Vector{Pair{String,Union{String,MultipartFile}}}
+function multipartparts(req::Request)::Vector{Pair{String,Union{String,MultipartFile}}}
     data, boundary = _multipart_request(req)
     scanned = _scan_multipart(data, boundary)
     parts = Pair{String,Union{String,MultipartFile}}[]
@@ -89,45 +91,51 @@ function parsemultipart_parts(req::Request)::Vector{Pair{String,Union{String,Mul
     return parts
 end
 
+struct _MultipartIterator{D,P}
+    data::D
+    parts::P
+end
+
+Base.length(it::_MultipartIterator) = length(it.parts)
+
+@inline function Base.iterate(it::_MultipartIterator, i::Int=1)
+    i > length(it.parts) && return nothing
+    part = it.parts[i]
+    return (part.name, _multipart_value(it.data, part)), i + 1
+end
+
 """
-    parsemultipart_each(f, req)
+    eachmultipart(req)
 
-Parse a `multipart/form-data` request and call `f(name, value)` for each part in
-order, where `value` is a `String` or [`MultipartFile`](@ref). The whole body is
-validated before the first callback runs, so malformed requests throw without
-partial callbacks. Unselected file inputs (`filename=""`) are omitted.
+Return an iterator over `(name, value)` pairs for each multipart part in order,
+where `value` is a `String` or [`MultipartFile`](@ref). The whole body is
+validated before the iterator is returned, and unselected file inputs
+(`filename=""`) are omitted.
 
-Supports do-block syntax:
 ```julia
-parsemultipart_each(req) do name, value
+for (name, value) in eachmultipart(req)
     # ...
 end
 ```
 """
-function parsemultipart_each(f::F, req::Request) where {F}
+function eachmultipart(req::Request)
     data, boundary = _multipart_request(req)
-    scanned = _scan_multipart(data, boundary)
-    for part in scanned
-        f(part.name, _multipart_value(data, part))
-    end
-    return nothing
+    return _MultipartIterator(data, _scan_multipart(data, boundary))
 end
 
-parsemultipart_each(req::Request, f::Function) = parsemultipart_each(f, req)
-
 """
-    parsemultipart_file(req, name="file") → Union{MultipartFile, Nothing}
+    multipartfile(req, field="file") → Union{MultipartFile, Nothing}
 
-Return the first uploaded file whose form field name equals `name`, or `nothing`
-when the request has no matching file. Text fields and other file names are
-ignored; the view in `MultipartFile.data` points into the request body. The
-whole multipart body is validated before returning, and unselected file inputs
-(`filename=""`) are omitted.
+Return the first uploaded file whose form field name equals `field`, or
+`nothing` when the request has no matching file. Text fields and other file
+names are ignored; the view in `MultipartFile.data` points into the request
+body. The whole multipart body is validated before returning, and unselected
+file inputs (`filename=""`) are omitted.
 """
-function parsemultipart_file(req::Request, name::AbstractString="file")::Union{Nothing,MultipartFile}
+function multipartfile(req::Request, field::AbstractString="file")::Union{Nothing,MultipartFile}
     data, boundary = _multipart_request(req)
     for part in _scan_multipart(data, boundary)
-        if part.has_filename && part.name == name
+        if part.has_filename && part.name == field
             return MultipartFile(part.name, part.filename, part.content_type,
                 view(data, part.body_start:part.body_end))
         end

@@ -2,7 +2,7 @@
     @testset "Default security headers" begin
         s = App()
         route!(s, :get, "/") do req; text("ok") end
-        s = use(s, security())
+        s = use(s, securityheaders())
 
         with_server(s) do port
             resp = HTTP.get("http://127.0.0.1:$port/"; status_exception=false)
@@ -18,7 +18,7 @@
     @testset "Custom security config" begin
         s = App()
         route!(s, :get, "/") do req; text("ok") end
-        s = use(s, security(frame_options="SAMEORIGIN", hsts_max_age_seconds=nothing))
+        s = use(s, securityheaders(frame_options="SAMEORIGIN", hsts_max_age_seconds=nothing))
 
         with_server(s) do port
             resp = HTTP.get("http://127.0.0.1:$port/"; status_exception=false)
@@ -31,7 +31,7 @@
     @testset "Every optional header is disabled with nothing" begin
         s = App()
         route!(s, :get, "/") do req; text("ok") end
-        s = use(s, security(hsts_max_age_seconds=nothing, frame_options=nothing,
+        s = use(s, securityheaders(hsts_max_age_seconds=nothing, frame_options=nothing,
                          content_type_options=false, referrer_policy=nothing))
 
         with_server(s) do port
@@ -47,7 +47,7 @@
     @testset "csp is opt-in" begin
         s = App()
         route!(s, :get, "/") do req; text("ok") end
-        s = use(s, security(csp="default-src 'self'"))
+        s = use(s, securityheaders(csp="default-src 'self'"))
 
         with_server(s) do port
             resp = HTTP.get("http://127.0.0.1:$port/"; status_exception=false)
